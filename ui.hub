@@ -935,31 +935,32 @@ local function createSantaHat(window)
     pom(ink, 13, 12)
     pom(snow, 14, 9.5)
 
-    -- "UI made by Haunted" follows the curve of the white fur cuff.
-    -- These are separate Drawing text objects, positioned in the same
-    -- top-right-relative coordinate system as the hat artwork.
+    -- Curved creator credit on the white cuff. Larger lettering and a
+    -- dark outline keep it readable at normal UI scale.
     local credit = "UI made by Haunted"
-    local spacing = 2.55
-    local startX = 15
+    local spacing = 3.05
+    local startX = 11
+    local visibleIndex = 0
     for index = 1, #credit do
         local character = credit:sub(index, index)
         if character ~= " " then
-            local localX = startX + (index - 1) * spacing
-            local offsetX = localX - 15
-            local localY = 38 + 0.20 * offsetX + 0.001 * offsetX * offsetX
+            local localX = startX + visibleIndex * spacing
+            local offsetX = localX - startX
+            local localY = 38 + 0.18 * offsetX + 0.0015 * offsetX * offsetX
             local label = window:_draw("Text", {
                 Text = character,
-                Color = ink,
-                Size = 5,
-                Outline = false,
+                Color = Color3.fromRGB(35, 18, 20),
+                Size = 8,
+                Outline = true,
                 Center = true,
-                ZIndex = 15
+                ZIndex = 30
             })
             table.insert(hat, {
                 object = label,
                 dx = localX - 59,
                 dy = localY - 43
             })
+            visibleIndex = visibleIndex + 1
         end
     end
 
