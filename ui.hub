@@ -934,23 +934,6 @@ local function createSantaHat(window)
     end
     pom(ink, 13, 12)
     pom(snow, 14, 9.5)
-
-    -- Single readable credit line centered on the white cuff.
-    -- Separate per-character drawings caused the letters to overlap.
-    local credit = window:_draw("Text", {
-        Text = "UI made by Haunted",
-        Color = Color3.fromRGB(25, 16, 18),
-        Size = 6,
-        Outline = true,
-        Center = true,
-        ZIndex = 30
-    })
-    table.insert(hat, {
-        object = credit,
-        dx = 36 - 59,
-        dy = 47 - 43
-    })
-
     return hat
 end
 
@@ -2160,6 +2143,16 @@ end
 function WindowMethods:Step()
     if self.Destroyed or Library._unloaded then return end
     local now = os.clock()
+    if self._titleCycleTitles then
+        local previous = self._titleCycleLast or now
+        self._titleCycleLast = now
+        self._titleCycleElapsed = (self._titleCycleElapsed or 0) + math.max(0, now - previous)
+        if self._titleCycleElapsed >= (self._titleCycleInterval or 3) then
+            self._titleCycleElapsed = self._titleCycleElapsed % (self._titleCycleInterval or 3)
+            self._titleCycleIndex = (self._titleCycleIndex or 1) % #self._titleCycleTitles + 1
+            self.Title = self._titleCycleTitles[self._titleCycleIndex]
+        end
+    end
     self._fpsFrames = (self._fpsFrames or 0) + 1
     self._fpsStarted = self._fpsStarted or now
     if now - self._fpsStarted >= 0.5 then
@@ -2713,6 +2706,11 @@ function Library:CreateWindow(...)
 
     local window = setmetatable({
         Title = info.Title or "UE Matcha",
+        _titleCycleTitles = info.Title == "Zenith Hub" and { "Zenith Hub", "UI made by Haunted" } or nil,
+        _titleCycleIndex = 1,
+        _titleCycleElapsed = 0,
+        _titleCycleInterval = 3,
+        _titleCycleLast = os.clock(),
         Position = position,
         Size = Vector2.new(width, height),
         Visible = info.AutoShow ~= false,
@@ -2826,7 +2824,6 @@ end
 
 Environment.Library = Library
 Environment.UELibrary = Library
-Environment.__ZENITH_UE_LIBRARY = Library
 Environment.Toggles = Toggles
 Environment.Options = Options
 
