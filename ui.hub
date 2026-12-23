@@ -2838,6 +2838,7 @@ end
 
 Environment.Library = Library
 Environment.UELibrary = Library
+Environment.__ZENITH_UE_LIBRARY = Library
 Environment.Toggles = Toggles
 Environment.Options = Options
 
