@@ -1,0 +1,2815 @@
+-- UE / Linoria-style UI compatibility port for Matcha LuaVM
+-- Drawing-based: no Instance.new, ScreenGui, UDim2, Enum, RunService, or TweenService.
+
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+    repeat
+        wait(0.1)
+        LocalPlayer = Players.LocalPlayer
+    until LocalPlayer
+end
+
+local Mouse = LocalPlayer:GetMouse()
+local HttpService = game:GetService("HttpService")
+local Environment = (type(getgenv) == "function" and getgenv()) or _G
+
+-- Stop an older copy before creating new Drawing objects. Re-executing the
+-- library without this leaves two render loops fighting over the same screen.
+local PreviousLibrary = Environment.UELibrary
+if PreviousLibrary and type(PreviousLibrary.Unload) == "function" then
+    pcall(function() PreviousLibrary:Unload() end)
+end
+
+local Toggles = Environment.Toggles or {}
+local Options = Environment.Options or {}
+Environment.Toggles = Toggles
+Environment.Options = Options
+
+local function clamp(value, minimum, maximum)
+    if value < minimum then return minimum end
+    if value > maximum then return maximum end
+    return value
+end
+
+local function round(value, places)
+    local power = 10 ^ (places or 0)
+    return math.floor(value * power + 0.5) / power
+end
+
+local UI_SCALE = 0.92
+local TEXT_Y_OFFSET = 4
+local TAB_TEXT_Y_OFFSET = 4
+local UI_COMPACT = false
+
+local function ui(value)
+    local compactScale = UI_COMPACT and 0.82 or 1
+    return math.max(1, math.floor(value * UI_SCALE * compactScale + 0.5))
+end
+
+local function rgbToHsv(color)
+    local r, g, b = color.R, color.G, color.B
+    local maximum = math.max(r, g, b)
+    local minimum = math.min(r, g, b)
+    local delta = maximum - minimum
+    local hue = 0
+
+    if delta > 0 then
+        if maximum == r then
+            hue = ((g - b) / delta) % 6
+        elseif maximum == g then
+            hue = ((b - r) / delta) + 2
+        else
+            hue = ((r - g) / delta) + 4
+        end
+        hue = hue / 6
+    end
+
+    local saturation = maximum == 0 and 0 or delta / maximum
+    return hue, saturation, maximum
+end
+
+local function hsvToRgb(hue, saturation, value)
+    hue = (hue or 0) % 1
+    saturation = clamp(saturation or 0, 0, 1)
+    value = clamp(value or 0, 0, 1)
+    local section = math.floor(hue * 6)
+    local fraction = hue * 6 - section
+    local p = value * (1 - saturation)
+    local q = value * (1 - fraction * saturation)
+    local t = value * (1 - (1 - fraction) * saturation)
+    section = section % 6
+    if section == 0 then return Color3.new(value, t, p) end
+    if section == 1 then return Color3.new(q, value, p) end
+    if section == 2 then return Color3.new(p, value, t) end
+    if section == 3 then return Color3.new(p, q, value) end
+    if section == 4 then return Color3.new(t, p, value) end
+    return Color3.new(value, p, q)
+end
+
+local function lerpColor(a, b, alpha)
+    return Color3.new(a.R + (b.R - a.R) * alpha, a.G + (b.G - a.G) * alpha, a.B + (b.B - a.B) * alpha)
+end
+
+local function inside(point, rect)
+    return rect and point.X >= rect.x and point.X <= rect.x + rect.w
+        and point.Y >= rect.y and point.Y <= rect.y + rect.h
+end
+
+local function safeCallback(callback, ...)
+    if type(callback) ~= "function" then return end
+    local ok, err = pcall(callback, ...)
+    if not ok then warn("UE Matcha callback error: " .. tostring(err)) end
+end
+
+local function copyTable(source)
+    local output = {}
+    for key, value in pairs(source or {}) do output[key] = value end
+    return output
+end
+
+local function keyName(code)
+    if code == nil then return "None" end
+    if type(code) == "string" then return code end
+    if code == 0x01 then return "MB1" end
+    if code == 0x02 then return "MB2" end
+    if code >= 0x30 and code <= 0x39 then return string.char(code) end
+    if code >= 0x41 and code <= 0x5A then return string.char(code) end
+    if code >= 0x70 and code <= 0x7B then return "F" .. tostring(code - 0x6F) end
+    local names = {
+        [0x08] = "Backspace", [0x09] = "Tab", [0x0D] = "Enter",
+        [0x10] = "Shift", [0x11] = "Ctrl", [0x12] = "Alt",
+        [0x1B] = "Escape", [0x20] = "Space", [0x23] = "End",
+        [0x24] = "Home", [0x25] = "Left", [0x26] = "Up",
+        [0x27] = "Right", [0x28] = "Down", [0x2D] = "Insert",
+        [0x2E] = "Delete"
+    }
+    return names[code] or ("0x" .. string.format("%02X", code))
+end
+
+local function keyCode(value)
+    if type(value) == "number" then return value end
+    if type(value) ~= "string" then return nil end
+    local upper = string.upper(value)
+    if upper == "MB1" then return 0x01 end
+    if upper == "MB2" then return 0x02 end
+    if #upper == 1 then return string.byte(upper) end
+    local functionNumber = tonumber(string.match(upper, "^F(%d+)$"))
+    if functionNumber and functionNumber >= 1 and functionNumber <= 12 then
+        return 0x6F + functionNumber
+    end
+    local names = {
+        NONE = nil, BACKSPACE = 0x08, TAB = 0x09, ENTER = 0x0D,
+        SHIFT = 0x10, CTRL = 0x11, ALT = 0x12, ESCAPE = 0x1B,
+        SPACE = 0x20, END = 0x23, HOME = 0x24, LEFT = 0x25,
+        UP = 0x26, RIGHT = 0x27, DOWN = 0x28, INSERT = 0x2D,
+        DELETE = 0x2E
+    }
+    return names[upper]
+end
+
+local Library = {
+    FontColor = Color3.fromRGB(255, 255, 255),
+    MainColor = Color3.fromRGB(28, 28, 28),
+    BackgroundColor = Color3.fromRGB(20, 20, 20),
+    AccentColor = Color3.fromRGB(255, 0, 0),
+    OutlineColor = Color3.fromRGB(50, 50, 50),
+    RiskColor = Color3.fromRGB(255, 50, 50),
+    ScrollTrackColor = Color3.fromRGB(62, 62, 66),
+    ScrollHandleColor = Color3.fromRGB(148, 148, 154),
+    Black = Color3.new(0, 0, 0),
+    FontSize = 13,
+    Toggled = true,
+    ToggleKey = nil,
+    Windows = {},
+    KeyPickerList = {},
+    Signals = {},
+    UnloadCallbacks = {},
+    _drawings = {},
+    _accentDrawings = {},
+    _themeDrawings = {},
+    _unloaded = false,
+    RainbowEnabled = false,
+    RainbowSpeed = 0.18,
+    StaticAccentColor = Color3.fromRGB(0, 85, 255),
+    UIOpacity = 1,
+    CompactMode = false,
+    PerformanceMode = false,
+    ShowFPS = false,
+    GradientEnabled = false,
+    GradientTopColor = Color3.fromRGB(25, 35, 55),
+    GradientBottomColor = Color3.fromRGB(12, 12, 18),
+    SettingsFile = "ue_matcha_settings.json",
+    ConfigFolder = "ue_matcha_configs",
+    NotifyConfig = { Alignment = "Left", BarSide = "Left", PositionX = 0, PositionY = 40 }
+}
+Library.Toggles = Toggles
+Library.Options = Options
+
+local function drawing(drawType, properties, owner)
+    local object = Drawing.new(drawType)
+    for key, value in pairs(properties or {}) do
+        if key ~= "NoTheme" then object[key] = value end
+    end
+    local zBase = owner and tonumber(owner.ZBase) or 0
+    local zIndex = properties and tonumber(properties.ZIndex)
+    if zBase ~= 0 and zIndex then object.ZIndex = zIndex + zBase end
+    object.Visible = false
+    object.Transparency = Library.UIOpacity
+    table.insert(Library._drawings, object)
+    local initialColor = properties and properties.Color
+    if initialColor and not properties.NoTheme then
+        local themeFields = {
+            "BackgroundColor", "MainColor", "OutlineColor", "FontColor",
+            "GradientTopColor", "GradientBottomColor"
+        }
+        for _, field in ipairs(themeFields) do
+            local fc = Library[field]
+            if fc and math.abs(initialColor.R - fc.R) < 0.0001
+                and math.abs(initialColor.G - fc.G) < 0.0001
+                and math.abs(initialColor.B - fc.B) < 0.0001 then
+                if not Library._themeDrawings[field] then Library._themeDrawings[field] = {} end
+                table.insert(Library._themeDrawings[field], object)
+                break
+            end
+        end
+        if math.abs(initialColor.R - Library.AccentColor.R) < 0.0001
+            and math.abs(initialColor.G - Library.AccentColor.G) < 0.0001
+            and math.abs(initialColor.B - Library.AccentColor.B) < 0.0001 then
+            table.insert(Library._accentDrawings, object)
+        end
+    end
+    if owner then table.insert(owner._drawings, object) end
+    return object
+end
+
+local function hideDeep(value)
+    if value == nil then return end
+    if type(value) == "table" then
+        for _, child in pairs(value) do hideDeep(child) end
+    else
+        pcall(function() value.Visible = false end)
+    end
+end
+
+local function removeDrawing(object)
+    if not object then return end
+    pcall(function() object:Remove() end)
+end
+
+function Library:SafeCallback(callback, ...)
+    safeCallback(callback, ...)
+end
+
+function Library:Notify(text, time)
+    -- Notifications are intentionally disabled in this build.  This keeps
+    -- config operations and scripts using Library:Notify silent.
+    return self
+end
+
+function Library:SetFontSize(size)
+    if type(size) == "number" and size > 0 then self.FontSize = size end
+end
+
+function Library:SetAccentColor(color)
+    if not color then return end
+    self.AccentColor = color
+    for _, object in ipairs(self._accentDrawings) do
+        pcall(function() object.Color = color end)
+    end
+end
+
+function Library:SetOpacity(value)
+    self.UIOpacity = clamp(tonumber(value) or 1, 0.2, 1)
+    for _, object in ipairs(self._drawings) do pcall(function() object.Transparency = self.UIOpacity end) end
+end
+
+function Library:SetThemeColor(field, color)
+    if not field or not color then return end
+    local tagged = self._themeDrawings[field]
+    if tagged then
+        for _, object in ipairs(tagged) do
+            pcall(function() object.Color = color end)
+        end
+    end
+    self[field] = color
+end
+
+function Library:GetDarkerColor(color)
+    return Color3.new(color.R * 0.75, color.G * 0.75, color.B * 0.75)
+end
+
+function Library:MapValue(value, minA, maxA, minB, maxB)
+    return (1 - ((value - minA) / (maxA - minA))) * minB + ((value - minA) / (maxA - minA)) * maxB
+end
+
+function Library:AttemptSave()
+    if self.SaveManager and type(self.SaveManager.Save) == "function" then
+        safeCallback(function() self.SaveManager:Save() end)
+    end
+end
+
+function Library:OnUnload(callback)
+    table.insert(self.UnloadCallbacks, callback)
+end
+
+function Library:UpdateBlur() end
+function Library:UpdateColorsUsingRegistry() end
+function Library:SetWatermarkVisibility() end
+function Library:SetKeybindVisibility() end
+function Library:SetWatermark() end
+
+local ControlMethods = {}
+ControlMethods.__index = ControlMethods
+local GroupMethods = {}
+GroupMethods.__index = GroupMethods
+local TabMethods = {}
+TabMethods.__index = TabMethods
+local TabboxMethods = {}
+TabboxMethods.__index = TabboxMethods
+local WindowMethods = {}
+WindowMethods.__index = WindowMethods
+
+function ControlMethods:AddTooltip(text)
+    self.Tooltip = text
+    return self
+end
+
+function ControlMethods:OnChanged(callback)
+    self.Changed = callback
+    return self
+end
+
+function ControlMethods:OnClick(callback)
+    self.Clicked = callback
+    return self
+end
+
+function ControlMethods:SetText(text)
+    self.Text = tostring(text or "")
+    return self
+end
+
+function ControlMethods:SetValue(value)
+    if self.Type == "Toggle" then
+        self.Value = value == true
+    elseif self.Type == "Slider" then
+        local numberValue = tonumber(value) or self.Min
+        self.Value = clamp(round(numberValue, self.Rounding), self.Min, self.Max)
+    elseif self.Type == "Dropdown" then
+        if self.Multi then
+            self.Value = type(value) == "table" and copyTable(value) or {}
+        else
+            self.Value = value
+        end
+    elseif self.Type == "Input" then
+        self.Value = tostring(value or "")
+    elseif self.Type == "KeyPicker" then
+        if type(value) == "table" then
+            self.Value = value[1] or value.Value or self.Value
+            self.Mode = value[2] or value.Mode or self.Mode
+        else
+            self.Value = value
+        end
+    elseif self.Type == "ColorPicker" then
+        self.Value = value or self.Value
+    end
+
+    safeCallback(self.Callback, self.Value)
+    safeCallback(self.Changed, self.Value)
+    -- Sliders update continuously while dragged; forcing a full visibility
+    -- refresh there would bring the flicker back. Dependencies are normally
+    -- driven by toggles/dropdowns, so only those invalidate the visible set.
+    if self.Window and (self.Type == "Toggle" or self.Type == "Dropdown") then
+        self.Window._visibilityDirty = true
+    end
+    return self
+end
+
+function ControlMethods:SetValueRGB(color, transparency)
+    if self.Type ~= "ColorPicker" then return self end
+    self.Value = color or self.Value
+    if transparency ~= nil then self.Transparency = transparency end
+    safeCallback(self.Callback, self.Value, self.Transparency)
+    safeCallback(self.Changed, self.Value, self.Transparency)
+    return self
+end
+
+function ControlMethods:SetValues(values)
+    if self.Type == "Dropdown" then self.Values = values or {} end
+    if self.Window then self.Window._visibilityDirty = true end
+    return self
+end
+
+function ControlMethods:GetState()
+    if self.Type ~= "KeyPicker" then return false end
+    local code = keyCode(self.Value)
+    if code == 0x01 then return ismouse1pressed() end
+    if code == 0x02 then return ismouse2pressed() end
+    return code ~= nil and iskeypressed(code)
+end
+
+function ControlMethods:GetActiveValues()
+    if self.Type ~= "Dropdown" then return {} end
+    if not self.Multi then return self.Value ~= nil and { self.Value } or {} end
+    local active = {}
+    for _, value in ipairs(self.Values or {}) do
+        if self.Value[value] == true then table.insert(active, value) end
+    end
+    return active
+end
+
+function ControlMethods:SetKeybindMode(mode)
+    if self.Type == "KeyPicker" then self.Mode = mode or self.Mode end
+    return self
+end
+
+function ControlMethods:GetTransparency()
+    return self.Transparency or 0
+end
+
+function ControlMethods:OnTransparencyChanged(callback)
+    self.TransparencyChanged = callback
+    return self
+end
+
+function ControlMethods:SetHSVFromRGB(color)
+    return self:SetValueRGB(color, self.Transparency)
+end
+
+function ControlMethods:GetValueFromXOffset(offset)
+    if self.Type ~= "Slider" then return self.Value end
+    local percent = clamp(tonumber(offset) or 0, 0, 1)
+    return self.Min + (self.Max - self.Min) * percent
+end
+
+function ControlMethods:UpdateColors() return self end
+function ControlMethods:Update() return self end
+function ControlMethods:RefreshKeybinds() return self end
+function ControlMethods:Display() return self end
+function ControlMethods:BuildDropdownList() return self end
+function ControlMethods:CloseDropdown()
+    if self.Window and self.Window.OpenDropdown == self then
+        self.Window.OpenDropdown = nil
+        self.Window._visibilityDirty = true
+    end
+    return self
+end
+function ControlMethods:OpenDropdown()
+    if self.Window and self.Type == "Dropdown" then
+        self.Window.OpenDropdown = self
+        self.Window._visibilityDirty = true
+    end
+    return self
+end
+function ControlMethods:DoClick()
+    if self.Type == "Button" then safeCallback(self.Callback) end
+    return self
+end
+
+function ControlMethods:AddKeyPicker(id, info)
+    return self.Group:_addKeyPicker(id, info or {}, self)
+end
+
+function ControlMethods:AddColorPicker(id, info)
+    return self.Group:_addColorPicker(id, info or {}, self)
+end
+
+function ControlMethods:AddColorPickerAlpha(id, info)
+    info = info or {}
+    info.Transparency = info.Transparency or 0
+    return self.Group:_addColorPicker(id, info, self)
+end
+
+function ControlMethods:AddButton(...)
+    if not self.Group then return nil end
+    return self.Group:AddButton(...)
+end
+
+local function register(group, control)
+    control.Group = group
+    control.Window = group.Window
+    control.Visible = control.Visible ~= false
+    setmetatable(control, ControlMethods)
+    table.insert(group.Controls, control)
+    return control
+end
+
+function GroupMethods:_new(typeName, data)
+    data = data or {}
+    data.Type = typeName
+    return register(self, data)
+end
+
+function GroupMethods:AddBlank(size)
+    self:_new("Blank", { Height = size or 5 })
+    return self
+end
+
+function GroupMethods:AddLabel(text, wraps)
+    return self:_new("Label", { Text = tostring(text or ""), Wrap = wraps == true, Height = wraps and 32 or 18 })
+end
+
+function GroupMethods:AddDivider()
+    return self:_new("Divider", { Height = 10 })
+end
+
+function GroupMethods:AddButton(...)
+    local first = select(1, ...)
+    local data = {}
+    if type(first) == "table" then
+        data.Text = first.Text or "Button"
+        data.Callback = first.Func or first.Callback
+        data.DoubleClick = first.DoubleClick == true
+        data.Tooltip = first.Tooltip
+    else
+        data.Text = tostring(first or "Button")
+        data.Callback = select(2, ...)
+    end
+    return self:_new("Button", data)
+end
+
+function GroupMethods:AddToggle(id, info)
+    info = info or {}
+    local control = self:_new("Toggle", {
+        Id = id, Text = info.Text or id, Value = info.Default == true,
+        Callback = info.Callback, Risky = info.Risky == true, Tooltip = info.Tooltip
+    })
+    Toggles[id] = control
+    return control
+end
+
+function GroupMethods:AddSlider(id, info)
+    info = info or {}
+    local control = self:_new("Slider", {
+        Id = id, Text = info.Text or id, Min = info.Min or 0, Max = info.Max or 100,
+        Rounding = info.Rounding or 0, Compact = info.Compact == true,
+        Suffix = info.Suffix or "", Callback = info.Callback,
+        Value = info.Default ~= nil and info.Default or (info.Min or 0), Tooltip = info.Tooltip
+    })
+    control.Value = clamp(round(control.Value, control.Rounding), control.Min, control.Max)
+    Options[id] = control
+    return control
+end
+
+function GroupMethods:AddDropdown(id, info)
+    info = info or {}
+    local control = self:_new("Dropdown", {
+        Id = id, Text = info.Text or id, Values = info.Values or {}, Multi = info.Multi == true,
+        AllowNull = info.AllowNull == true, Callback = info.Callback,
+        Value = info.Multi and (type(info.Default) == "table" and copyTable(info.Default) or {}) or info.Default,
+        Tooltip = info.Tooltip, SpecialType = info.SpecialType,
+        MaxVisible = tonumber(info.MaxVisible)
+    })
+    if control.Value == nil and not control.AllowNull and #control.Values > 0 then control.Value = control.Values[1] end
+    Options[id] = control
+    return control
+end
+
+function GroupMethods:AddInput(id, info)
+    info = info or {}
+    local control = self:_new("Input", {
+        Id = id, Text = info.Text or id, Value = tostring(info.Default or ""),
+        Numeric = info.Numeric == true, Finished = info.Finished == true,
+        Callback = info.Callback, Placeholder = info.Placeholder or "", Tooltip = info.Tooltip
+    })
+    Options[id] = control
+    return control
+end
+
+function GroupMethods:_addKeyPicker(id, info, attached)
+    local control = self:_new("KeyPicker", {
+        Id = id, Text = info.Text or (attached and attached.Text) or id,
+        Value = info.Default or "None", Mode = info.Mode or "Toggle",
+        Modes = info.Modes or { "Always", "Toggle", "Hold" }, Callback = info.Callback,
+        SyncToggleState = info.SyncToggleState == true, NoUI = info.NoUI == true,
+        Attached = attached, Inline = attached ~= nil and info.Inline ~= false,
+        Tooltip = info.Tooltip, LastState = false
+    })
+    if attached and control.Inline then attached.InlineKeyPicker = control end
+    Options[id] = control
+    table.insert(Library.KeyPickerList, control)
+    return control
+end
+
+function GroupMethods:AddKeyPicker(id, info)
+    return self:_addKeyPicker(id, info or {}, nil)
+end
+
+-- Wabi-style combined row. The returned toggle and key picker still appear in
+-- Toggles[id] / Options[keybindId] and keep all normal Linoria methods.
+function GroupMethods:AddToggleWithKeybind(toggleId, keybindId, info)
+    info = info or {}
+    local toggle = self:AddToggle(toggleId, info)
+    local keyInfo = type(info.Keybind) == "table" and copyTable(info.Keybind) or {}
+    keyInfo.Text = keyInfo.Text or info.Text or toggleId
+    keyInfo.Default = keyInfo.Default or info.DefaultKey or "None"
+    keyInfo.Mode = keyInfo.Mode or "Toggle"
+    if keyInfo.SyncToggleState == nil then keyInfo.SyncToggleState = true end
+    keyInfo.Inline = true
+    local picker = toggle:AddKeyPicker(keybindId or (toggleId .. "_key"), keyInfo)
+    return toggle, picker
+end
+
+function GroupMethods:_addColorPicker(id, info, attached)
+    local control = self:_new("ColorPicker", {
+        Id = id, Text = info.Title or info.Text or (attached and attached.Text) or id,
+        Value = info.Default or Color3.new(1, 1, 1), Transparency = info.Transparency or 0,
+        Callback = info.Callback, Attached = attached, Tooltip = info.Tooltip, PaletteIndex = 1
+    })
+    Options[id] = control
+    return control
+end
+
+function GroupMethods:AddColorPicker(id, info)
+    return self:_addColorPicker(id, info or {}, nil)
+end
+
+function GroupMethods:AddColorPickerAlpha(id, info)
+    info = info or {}
+    info.Transparency = info.Transparency or 0
+    return self:_addColorPicker(id, info, nil)
+end
+
+function GroupMethods:AddDependencyBox()
+    local dependency = self:_new("Dependency", { Controls = {}, Dependencies = {} })
+    dependency.Window = self.Window
+    dependency.Group = self
+    setmetatable(dependency, GroupMethods)
+    return dependency
+end
+
+function GroupMethods:SetupDependencies(dependencies)
+    self.Dependencies = dependencies or {}
+    return self
+end
+
+function GroupMethods:_dependenciesMet()
+    for _, dependency in pairs(self.Dependencies or {}) do
+        local option = dependency[1]
+        local expected = dependency[2]
+        if not option or option.Value ~= expected then return false end
+    end
+    return true
+end
+
+function GroupMethods:AddRow(columns)
+    local results = {}
+    for i = 1, math.max(1, tonumber(columns) or 2) do results[i] = self end
+    return unpack(results)
+end
+
+function GroupMethods:Resize() return self end
+
+function TabMethods:AddGroupbox(info)
+    info = info or {}
+    local group = setmetatable({
+        Name = info.Name or "Groupbox", Side = info.Side == 2 and 2 or 1,
+        Controls = {}, Window = self.Window, Tab = self, Type = "Groupbox"
+    }, GroupMethods)
+    table.insert(self.Groups, group)
+    self.Groupboxes[group.Name] = group
+    return group
+end
+
+function TabMethods:AddLeftGroupbox(name)
+    return self:AddGroupbox({ Name = name, Side = 1 })
+end
+
+function TabMethods:AddRightGroupbox(name)
+    return self:AddGroupbox({ Name = name, Side = 2 })
+end
+
+function TabMethods:AddTabbox(info)
+    info = info or {}
+    local tabbox = setmetatable({
+        Name = info.Name or "", Side = info.Side == 2 and 2 or 1,
+        Tabs = {}, TabList = {}, Window = self.Window, ParentTab = self,
+        Active = nil, Type = "Tabbox"
+    }, TabboxMethods)
+    table.insert(self.TabboxesList, tabbox)
+    self.Tabboxes[tabbox.Name] = tabbox
+    return tabbox
+end
+
+function TabMethods:AddLeftTabbox(name)
+    return self:AddTabbox({ Name = name, Side = 1 })
+end
+
+function TabMethods:AddRightTabbox(name)
+    return self:AddTabbox({ Name = name, Side = 2 })
+end
+
+function TabMethods:ShowTab()
+    self.Window.ActiveTab = self
+    self.Window.OpenDropdown = nil
+    self.Window._visibilityDirty = true
+    return self
+end
+
+function TabMethods:HideTab() return self end
+function TabMethods:SetLayoutOrder(order) self.LayoutOrder = order return self end
+
+function TabboxMethods:AddTab(name)
+    local page = setmetatable({
+        Name = name, Controls = {}, Window = self.Window, Tabbox = self,
+        Type = "TabboxPage", Dependencies = {}
+    }, GroupMethods)
+    self.Tabs[name] = page
+    table.insert(self.TabList, page)
+    if not self.Active then self.Active = page end
+    function page:Show()
+        self.Tabbox.Active = self
+        self.Window.OpenDropdown = nil
+        self.Window._visibilityDirty = true
+        return self
+    end
+    function page:Hide() return self end
+    return page
+end
+
+local function controlHeight(control)
+    if control.Visible == false then return 0 end
+    if control.Type == "KeyPicker" and control.Inline then return 0 end
+    if control.Type == "Dependency" then
+        if not control:_dependenciesMet() then return 0 end
+        local total = 0
+        for _, child in ipairs(control.Controls) do total = total + controlHeight(child) end
+        return total
+    end
+    if control.Type == "Blank" then return ui(control.Height or 5) end
+    if control.Type == "Label" then return ui(control.Height or 18) end
+    if control.Type == "Divider" then return ui(10) end
+    if control.Type == "Button" then return ui(24) end
+    if control.Type == "Toggle" then return ui(20) end
+    if control.Type == "Slider" then return ui(40) end
+    if control.Type == "Dropdown" then return ui(40) end
+    if control.Type == "Input" then return ui(40) end
+    if control.Type == "KeyPicker" or control.Type == "ColorPicker" then return ui(22) end
+    return ui(20)
+end
+
+local function controlsHeight(controls)
+    local total = 0
+    for _, control in ipairs(controls or {}) do total = total + controlHeight(control) end
+    return total
+end
+
+local function dropdownRows(control)
+    local total = #control.Values
+    if total <= 0 then return 0 end
+    local rows = tonumber(control._dropRows) or tonumber(control.MaxVisible) or 8
+    return math.floor(clamp(rows, math.min(3, total), total))
+end
+
+local wheelTotal = 0
+do
+    local ok, uis = pcall(function() return game:GetService("UserInputService") end)
+    if ok and uis then
+        local function onInput(input)
+            local delta = 0
+            pcall(function()
+                local position = input.Position
+                if position then delta = tonumber(position.Z) or 0 end
+            end)
+            if delta == 0 then
+                pcall(function()
+                    local change = input.Delta
+                    if change then delta = tonumber(change.Z) or 0 end
+                end)
+            end
+            if delta ~= 0 then wheelTotal = wheelTotal + delta end
+        end
+        local connections = {}
+        for _, name in ipairs({ "InputChanged", "InputBegan" }) do
+            local ok2, signal = pcall(function() return uis[name] end)
+            if ok2 and signal then
+                local ok3, connection = pcall(function() return signal:Connect(onInput) end)
+                if not (ok3 and connection) then
+                    ok3, connection = pcall(function() return signal:connect(onInput) end)
+                end
+                if ok3 and connection then table.insert(connections, connection) end
+            end
+        end
+        if #connections > 0 then Library._wheelConnections = connections end
+    end
+end
+
+local wheelReaders = {}
+table.insert(wheelReaders, function() return wheelTotal end)
+do
+    local ok, fn = pcall(function() return getscrollwheel end)
+    if ok and type(fn) == "function" then
+        table.insert(wheelReaders, function()
+            local called, value = pcall(fn)
+            if called and type(value) == "number" then return value end
+            return nil
+        end)
+    end
+end
+do
+    local ok, fn = pcall(function() return getmousewheel end)
+    if ok and type(fn) == "function" then
+        table.insert(wheelReaders, function()
+            local called, value = pcall(fn)
+            if called and type(value) == "number" then return value end
+            return nil
+        end)
+    end
+end
+do
+    local ok, mouse = pcall(function() return LocalPlayer:GetMouse() end)
+    if ok and mouse then
+        table.insert(wheelReaders, function()
+            local called, value = pcall(function() return mouse.Wheel end)
+            if called and type(value) == "number" then return value end
+            return nil
+        end)
+    end
+end
+
+local function readWheel()
+    local sawZero = false
+    for _, reader in ipairs(wheelReaders) do
+        local value = reader()
+        if value ~= nil then
+            if value ~= 0 then return value end
+            sawZero = true
+        end
+    end
+    if sawZero then return 0 end
+    return nil
+end
+
+local function wheelTicks(delta)
+    if delta == 0 then return 0 end
+    local magnitude = math.abs(delta)
+    local ticks = magnitude >= 120 and math.floor(magnitude / 120 + 0.5) or math.max(1, math.floor(magnitude))
+    if ticks < 1 then ticks = 1 end
+    if ticks > 3 then ticks = 3 end
+    return delta > 0 and -ticks or ticks
+end
+
+local function readWheel()
+    if wheelTotal ~= 0 then return wheelTotal end
+    if fallbackWheel then return fallbackWheel() end
+    return nil
+end
+
+local function wheelTicks(delta)
+    if delta == 0 then return 0 end
+    local magnitude = math.abs(delta)
+    local ticks = magnitude >= 120 and math.floor(magnitude / 120 + 0.5) or math.max(1, math.floor(magnitude))
+    if ticks < 1 then ticks = 1 end
+    if ticks > 3 then ticks = 3 end
+    return delta > 0 and -ticks or ticks
+end
+
+local function displayDropdown(control)
+    if control.Multi then
+        local selected = {}
+        for _, value in ipairs(control.Values) do
+            if control.Value[value] == true then table.insert(selected, tostring(value)) end
+        end
+        return #selected > 0 and table.concat(selected, ", ") or "None"
+    end
+    return control.Value ~= nil and tostring(control.Value) or "None"
+end
+
+function WindowMethods:_draw(drawType, properties)
+    return drawing(drawType, properties, self)
+end
+
+-- Mirrored Santa hat, in pixels relative to the top-right corner (59, 43).
+-- Each group of six numbers describes two control points and a cubic endpoint.
+local function createSantaHat(window)
+    local ink = Color3.fromRGB(15, 11, 14)
+    local red = Color3.fromRGB(222, 5, 10)
+    local snow = Color3.fromRGB(253, 253, 255)
+    local hat = {}
+    local function fill(color, layer, x, y, curves)
+        local rows = {}
+        local function edge(nx, ny)
+            for row = math.ceil(math.min(y, ny) - 0.5), math.ceil(math.max(y, ny) - 0.5) - 1 do
+                local cuts = rows[row] or {}
+                rows[row] = cuts
+                table.insert(cuts, round(x + (nx - x) * (row + 0.5 - y) / (ny - y)))
+            end
+            x, y = nx, ny
+        end
+        for _, c in ipairs(curves) do
+            local sx, sy = x, y
+            for step = 1, 24 do
+                local t = step / 24
+                local u = 1 - t
+                edge(u^3*sx + 3*u*u*t*c[1] + 3*u*t*t*c[3] + t^3*c[5],
+                     u^3*sy + 3*u*u*t*c[2] + 3*u*t*t*c[4] + t^3*c[6])
+            end
+        end
+        -- Cache horizontal strips so stationary windows need no drawing updates.
+        for row, cuts in pairs(rows) do
+            table.sort(cuts)
+            for i = 1, #cuts - 1, 2 do
+                local width = cuts[i + 1] - cuts[i]
+                if width > 0 then
+                    local strip = window:_draw("Square", {
+                        Filled = true, Color = color, NoTheme = true,
+                        ZIndex = layer, Size = Vector2.new(width, 1)
+                    })
+                    table.insert(hat, { object = strip, dx = cuts[i] - 59, dy = row - 43 })
+                end
+            end
+        end
+    end
+
+    -- Crown and the crease where the tip folds back over the side.
+    fill(ink, 9, 8, 30, {
+        { 41,-16, 74,-9, 87,55 }, { 84,56, 80,57, 76,56 },
+        { 73,48, 70,42, 67,39 }, { 68,43, 68,47, 68,51 },
+        { 47,43, 26,35, 8,30 }
+    })
+    fill(red, 10, 12, 29, {
+        { 43,-13, 72,-4, 84,54 }, { 82,54, 80,54, 78,54 },
+        { 72,38, 63,26, 50,19 }, { 62,28, 65,34, 65,48 },
+        { 47,40, 29,34, 12,29 }
+    })
+    -- Sloped fur cuff.
+    fill(ink, 11, 2, 34, {
+        { 3,27, 8,26, 15,27 }, { 32,28, 58,37, 68,45 },
+        { 74,50, 70,63, 65,66 }, { 61,69, 58,65, 56,63 },
+        { 45,55, 17,48, 11,50 }, { 1,56, -2,44, 2,34 }
+    })
+    fill(snow, 12, 4, 35, {
+        { 5,29, 9,29, 15,29 }, { 32,30, 57,39, 66,47 },
+        { 71,51, 67,62, 64,64 }, { 61,66, 60,63, 58,61 },
+        { 46,53, 17,45, 10,48 }, { 3,52, 1,44, 4,35 }
+    })
+    local function pom(color, layer, radius)
+        local d = radius * 0.552285
+        local x, y, r = 83, 60, radius
+        fill(color, layer, x+r, y, {
+            { x+r,y+d, x+d,y+r, x,y+r }, { x-d,y+r, x-r,y+d, x-r,y },
+            { x-r,y-d, x-d,y-r, x,y-r }, { x+d,y-r, x+r,y-d, x+r,y }
+        })
+    end
+    pom(ink, 13, 12)
+    pom(snow, 14, 9.5)
+    return hat
+end
+
+function WindowMethods:_ensureFrame()
+    if self.Frame then return end
+    self.Frame = {
+        Background = self:_draw("Square", { Filled = true, Color = Library.BackgroundColor, ZIndex = 1 }),
+        Header = self:_draw("Square", { Filled = true, Color = Library.MainColor, ZIndex = 2 }),
+        Border = self:_draw("Square", { Filled = false, Thickness = 1, Color = Library.Black, ZIndex = 5 }),
+        InnerBorder = self:_draw("Square", { Filled = false, Thickness = 1, Color = Library.OutlineColor, ZIndex = 4 }),
+        Accent = self:_draw("Square", { Filled = true, Color = Library.AccentColor, ZIndex = 6 }),
+        Title = self:_draw("Text", { Text = self.Title, Color = Library.FontColor, Size = Library.FontSize, Outline = true, ZIndex = 7 }),
+        TabLine = self:_draw("Line", { Thickness = 1, Color = Library.OutlineColor, ZIndex = 4 }),
+        BottomBorder = self:_draw("Line", { Thickness = 1, Color = Library.Black, ZIndex = 7 }),
+        BottomInnerBorder = self:_draw("Line", { Thickness = 1, Color = Library.OutlineColor, ZIndex = 6 }),
+        DragWireframe = self:_draw("Square", { Filled = false, Thickness = 2, Color = Library.AccentColor, ZIndex = 60 })
+    }
+    self.Frame.Gradient = {}
+    for index = 1, 64 do
+        self.Frame.Gradient[index] = self:_draw("Square", { Filled = true, Color = Library.GradientTopColor, ZIndex = 1 })
+    end
+    self.Frame.FPS = self:_draw("Text", { Text = "", Color = Library.FontColor, Size = Library.FontSize, Outline = true, Center = false, ZIndex = 8 })
+    if not self.Popup then self.Frame.SantaHat = createSantaHat(self) end
+end
+
+function WindowMethods:_ensureTabPack(tab)
+    if tab._pack then return tab._pack end
+    tab._pack = {
+        Background = self:_draw("Square", { Filled = true, Color = Library.BackgroundColor, ZIndex = 3 }),
+        Text = self:_draw("Text", { Text = tab.Name, Color = Library.FontColor, Size = Library.FontSize, Outline = true, Center = true, ZIndex = 7 }),
+        Accent = self:_draw("Square", { Filled = true, Color = Library.AccentColor, ZIndex = 8 })
+    }
+    return tab._pack
+end
+
+function WindowMethods:_ensureGroupPack(group)
+    if group._pack then return group._pack end
+    group._pack = {
+        Background = self:_draw("Square", { Filled = true, Color = Library.BackgroundColor, ZIndex = 2 }),
+        Border = self:_draw("Square", { Filled = false, Thickness = 1, Color = Library.OutlineColor, ZIndex = 4 }),
+        Inner = self:_draw("Square", { Filled = false, Thickness = 1, Color = Library.Black, ZIndex = 3 }),
+        Accent = self:_draw("Square", { Filled = true, Color = Library.AccentColor, ZIndex = 5 }),
+        Title = self:_draw("Text", { Text = group.Name or "", Color = Library.FontColor, Size = Library.FontSize, Outline = true, ZIndex = 6 })
+    }
+    return group._pack
+end
+
+function WindowMethods:_ensureControlPack(control)
+    if control._pack then return control._pack end
+    local pack = {}
+
+    if control.Type == "Label" then
+        pack.Text = self:_draw("Text", { Color = Library.FontColor, Size = Library.FontSize, Outline = true, ZIndex = 8 })
+    elseif control.Type == "Divider" then
+        pack.Line = self:_draw("Line", { Thickness = 1, Color = Library.OutlineColor, ZIndex = 7 })
+    elseif control.Type == "Button" then
+        pack.Background = self:_draw("Square", { Filled = true, Color = Library.MainColor, ZIndex = 7 })
+        pack.Border = self:_draw("Square", { Filled = false, Thickness = 1, Color = Library.Black, ZIndex = 8 })
+        pack.InnerBorder = self:_draw("Square", { Filled = false, Thickness = 1, Color = Library.OutlineColor, ZIndex = 9 })
+        pack.BottomBorder = self:_draw("Line", { Thickness = 1, Color = Library.Black, ZIndex = 10 })
+        pack.Text = self:_draw("Text", { Color = Library.FontColor, Size = Library.FontSize, Outline = true, Center = true, ZIndex = 10 })
+    elseif control.Type == "Toggle" then
+        pack.Outer = self:_draw("Square", { Filled = true, Color = Library.Black, ZIndex = 7 })
+        pack.Inner = self:_draw("Square", { Filled = true, Color = Library.MainColor, ZIndex = 8 })
+        pack.Fill = self:_draw("Square", { Filled = true, Color = Library.AccentColor, ZIndex = 9 })
+        pack.Text = self:_draw("Text", { Color = Library.FontColor, Size = Library.FontSize, Outline = true, ZIndex = 9 })
+    elseif control.Type == "Slider" then
+        pack.Text = self:_draw("Text", { Color = Library.FontColor, Size = Library.FontSize, Outline = true, ZIndex = 8 })
+        pack.Value = self:_draw("Text", { Color = Library.FontColor, Size = Library.FontSize, Outline = true, Center = true, ZIndex = 8 })
+        pack.Bar = self:_draw("Square", { Filled = true, Color = Library.MainColor, ZIndex = 7 })
+        pack.Border = self:_draw("Square", { Filled = false, Thickness = 1, Color = Library.OutlineColor, ZIndex = 8 })
+        pack.Fill = self:_draw("Square", { Filled = true, Color = Library.AccentColor, ZIndex = 9 })
+    elseif control.Type == "Dropdown" or control.Type == "Input" or control.Type == "KeyPicker" then
+        pack.Text = self:_draw("Text", { Color = Library.FontColor, Size = Library.FontSize, Outline = true, ZIndex = 8 })
+        pack.Box = self:_draw("Square", { Filled = true, Color = Library.MainColor, ZIndex = 7 })
+        pack.Border = self:_draw("Square", { Filled = false, Thickness = 1, Color = Library.OutlineColor, ZIndex = 8 })
+        pack.Value = self:_draw("Text", { Color = Library.FontColor, Size = Library.FontSize, Outline = true, Center = true, ZIndex = 9 })
+    elseif control.Type == "ColorPicker" then
+        pack.Text = self:_draw("Text", { Color = Library.FontColor, Size = Library.FontSize, Outline = true, ZIndex = 8 })
+        pack.Swatch = self:_draw("Square", { Filled = true, Color = control.Value, ZIndex = 8, NoTheme = true })
+        pack.Border = self:_draw("Square", { Filled = false, Thickness = 1, Color = Library.Black, ZIndex = 9 })
+    end
+
+    control._pack = pack
+    return pack
+end
+
+function WindowMethods:_renderControl(control, x, y, width, activeList)
+    if control.Visible == false then return y end
+    -- Attached key pickers are drawn by their toggle so both controls share
+    -- one row. They are still added to the active list there for mouse input.
+    if control.Type == "KeyPicker" and control.Inline then return y end
+    if control.Type == "Dependency" then
+        if not control:_dependenciesMet() then return y end
+        for _, child in ipairs(control.Controls) do
+            y = self:_renderControl(child, x, y, width, activeList)
+        end
+        return y
+    end
+
+    local height = controlHeight(control)
+    if height <= 0 then return y end
+    control._rect = { x = x, y = y, w = width, h = height }
+    table.insert(activeList, control)
+
+    if control.Type == "Blank" then return y + height end
+
+    local pack = self:_ensureControlPack(control)
+    if control.Type == "Label" then
+        pack.Text.Text = control.Text or ""
+        pack.Text.Position = Vector2.new(x, y + 1 + TEXT_Y_OFFSET)
+        pack.Text.Visible = true
+
+    elseif control.Type == "Divider" then
+        pack.Line.From = Vector2.new(x, y + ui(4))
+        pack.Line.To = Vector2.new(x + width, y + ui(4))
+        pack.Line.Visible = true
+
+    elseif control.Type == "Button" then
+        local hovered = inside(self.MousePosition, control._rect)
+        pack.Background.Position = Vector2.new(x, y + ui(2))
+        pack.Background.Size = Vector2.new(width, ui(20))
+        pack.Background.Color = Library.MainColor
+        pack.Background.Visible = true
+        pack.Border.Position = Vector2.new(x, y + ui(2))
+        pack.Border.Size = Vector2.new(width, ui(20))
+        pack.Border.Color = hovered and Library.AccentColor or Library.Black
+        pack.Border.Visible = true
+        pack.InnerBorder.Position = Vector2.new(x + 1, y + ui(3))
+        pack.InnerBorder.Size = Vector2.new(width - 2, ui(18))
+        pack.InnerBorder.Visible = true
+        local buttonBottom = y + ui(2) + ui(20) - 1
+        pack.BottomBorder.From = Vector2.new(x, buttonBottom)
+        pack.BottomBorder.To = Vector2.new(x + width - 1, buttonBottom)
+        pack.BottomBorder.Color = hovered and Library.AccentColor or Library.Black
+        pack.BottomBorder.Visible = true
+        pack.Text.Text = control.Text or "Button"
+        pack.Text.Position = Vector2.new(x + width / 2, y + ui(7) + TEXT_Y_OFFSET + 2)
+        pack.Text.Visible = true
+
+    elseif control.Type == "Toggle" then
+        local boxY = y + ui(3)
+        pack.Outer.Position = Vector2.new(x, boxY)
+        pack.Outer.Size = Vector2.new(ui(14), ui(14))
+        pack.Outer.Visible = true
+        pack.Inner.Position = Vector2.new(x + 1, boxY + 1)
+        pack.Inner.Size = Vector2.new(ui(12), ui(12))
+        pack.Inner.Visible = true
+        pack.Fill.Position = Vector2.new(x + ui(3), boxY + ui(3))
+        pack.Fill.Size = Vector2.new(ui(8), ui(8))
+        pack.Fill.Color = control.Risky and Library.RiskColor or Library.AccentColor
+        pack.Fill.Visible = control.Value == true
+        pack.Text.Text = control.Text or control.Id
+        pack.Text.Color = control.Risky and Library.RiskColor or Library.FontColor
+        pack.Text.Position = Vector2.new(x + ui(20), y + ui(2) + TEXT_Y_OFFSET - 2)
+        pack.Text.Visible = true
+
+        local picker = control.InlineKeyPicker
+        if picker and picker.Visible ~= false and not picker.NoUI then
+            local pickerPack = self:_ensureControlPack(picker)
+            local boxW = ui(70)
+            local boxX = x + width - boxW
+            local pickerRect = { x = boxX, y = y + 1, w = boxW, h = ui(18) }
+
+            -- Do not let the toggle's click area cover the keybind box.
+            control._rect.w = math.max(ui(18), boxX - x - ui(4))
+            picker._rect = pickerRect
+            picker._boxRect = pickerRect
+            table.insert(activeList, picker)
+
+            pickerPack.Text.Visible = false
+            pickerPack.Box.Position = Vector2.new(boxX, y + 1)
+            pickerPack.Box.Size = Vector2.new(boxW, ui(18))
+            pickerPack.Box.Visible = true
+            pickerPack.Border.Position = Vector2.new(boxX, y + 1)
+            pickerPack.Border.Size = Vector2.new(boxW, ui(18))
+            pickerPack.Border.Color = self.CaptureKey == picker and Library.AccentColor or Library.OutlineColor
+            pickerPack.Border.Visible = true
+            pickerPack.Value.Text = self.CaptureKey == picker and "[...]" or ("[" .. keyName(picker.Value) .. "]")
+            pickerPack.Value.Position = Vector2.new(boxX + boxW / 2, y + ui(5) + TEXT_Y_OFFSET)
+            pickerPack.Value.Visible = true
+        end
+
+    elseif control.Type == "Slider" then
+        local percent = (control.Value - control.Min) / math.max(0.0001, control.Max - control.Min)
+        pack.Text.Text = control.Text or control.Id
+        pack.Text.Position = Vector2.new(x, y + TEXT_Y_OFFSET)
+        pack.Text.Visible = true
+        pack.Value.Text = tostring(control.Value) .. tostring(control.Suffix or "")
+        pack.Value.Position = Vector2.new(x + width - 30, y + 1 + TEXT_Y_OFFSET + 2)
+        pack.Value.Visible = true
+        pack.Bar.Position = Vector2.new(x, y + ui(20))
+        pack.Bar.Size = Vector2.new(width, ui(13))
+        pack.Bar.Visible = true
+        pack.Border.Position = Vector2.new(x, y + ui(20))
+        pack.Border.Size = Vector2.new(width, ui(13))
+        pack.Border.Visible = true
+        pack.Fill.Position = Vector2.new(x + 1, y + ui(21))
+        pack.Fill.Size = Vector2.new(math.max(0, (width - 2) * percent), ui(11))
+        pack.Fill.Visible = true
+        control._barRect = { x = x, y = y + ui(20), w = width, h = ui(13) }
+
+    elseif control.Type == "Dropdown" or control.Type == "Input" then
+        pack.Text.Text = control.Text or control.Id
+        pack.Text.Position = Vector2.new(x, y + TEXT_Y_OFFSET)
+        pack.Text.Visible = true
+        pack.Box.Position = Vector2.new(x, y + ui(17))
+        pack.Box.Size = Vector2.new(width, ui(19))
+        pack.Box.Visible = true
+        pack.Border.Position = Vector2.new(x, y + ui(17))
+        pack.Border.Size = Vector2.new(width, ui(19))
+        pack.Border.Color = self.CaptureInput == control and Library.AccentColor or Library.OutlineColor
+        pack.Border.Visible = true
+        local text
+        if control.Type == "Dropdown" then
+            text = displayDropdown(control)
+        else
+            text = control.Value ~= "" and control.Value or control.Placeholder
+            if self.CaptureInput == control then text = text .. "_" end
+        end
+        pack.Value.Text = text
+        pack.Value.Position = Vector2.new(x + width / 2, y + ui(21) + TEXT_Y_OFFSET + 2)
+        pack.Value.Visible = true
+        control._boxRect = { x = x, y = y + ui(17), w = width, h = ui(19) }
+
+    elseif control.Type == "KeyPicker" then
+        pack.Text.Text = control.Text or control.Id
+        pack.Text.Position = Vector2.new(x, y + 2 + TEXT_Y_OFFSET)
+        pack.Text.Visible = not control.NoUI
+        local boxW = ui(80)
+        local boxX = x + width - boxW
+        pack.Box.Position = Vector2.new(boxX, y + 1)
+        pack.Box.Size = Vector2.new(boxW, ui(18))
+        pack.Box.Visible = not control.NoUI
+        pack.Border.Position = Vector2.new(boxX, y + 1)
+        pack.Border.Size = Vector2.new(boxW, ui(18))
+        pack.Border.Color = self.CaptureKey == control and Library.AccentColor or Library.OutlineColor
+        pack.Border.Visible = not control.NoUI
+        pack.Value.Text = self.CaptureKey == control and "[...]" or ("[" .. keyName(control.Value) .. "]")
+        pack.Value.Position = Vector2.new(boxX + boxW / 2, y + 5 + TEXT_Y_OFFSET)
+        pack.Value.Visible = not control.NoUI
+        control._boxRect = { x = boxX, y = y + 1, w = boxW, h = ui(18) }
+
+    elseif control.Type == "ColorPicker" then
+        pack.Text.Text = control.Text or control.Id
+        pack.Text.Position = Vector2.new(x, y + 2 + TEXT_Y_OFFSET)
+        pack.Text.Visible = true
+        local swatchX = x + width - ui(38)
+        local swatchY = y + ui(4)
+        pack.Swatch.Position = Vector2.new(swatchX + 1, swatchY + 1)
+        pack.Swatch.Size = Vector2.new(ui(38) - 2, ui(16) - 2)
+        pack.Swatch.Color = control.Value
+        pack.Swatch.Visible = true
+        pack.Border.Position = Vector2.new(swatchX, swatchY)
+        pack.Border.Size = Vector2.new(ui(38), ui(16))
+        pack.Border.Visible = true
+        control._boxRect = { x = swatchX, y = swatchY, w = ui(38), h = ui(16) }
+    end
+
+    return y + height
+end
+
+function WindowMethods:_renderGroup(group, x, y, width, activeList)
+    local pack = self:_ensureGroupPack(group)
+    local height = ui(26) + controlsHeight(group.Controls)
+    group._rect = { x = x, y = y, w = width, h = height }
+
+    pack.Background.Position = Vector2.new(x, y)
+    pack.Background.Size = Vector2.new(width, height)
+    pack.Background.Visible = true
+    pack.Border.Position = Vector2.new(x, y)
+    pack.Border.Size = Vector2.new(width, height)
+    pack.Border.Visible = true
+    pack.Inner.Position = Vector2.new(x + 1, y + 1)
+    pack.Inner.Size = Vector2.new(width - 2, height - 2)
+    pack.Inner.Visible = true
+    pack.Accent.Position = Vector2.new(x + 1, y + 1)
+    pack.Accent.Size = Vector2.new(width - 2, 2)
+    pack.Accent.Visible = true
+    pack.Title.Text = group.Name or ""
+    pack.Title.Position = Vector2.new(x + ui(6), y + ui(5) + TEXT_Y_OFFSET)
+    pack.Title.Visible = true
+
+    local controlY = y + ui(23)
+    for _, control in ipairs(group.Controls) do
+        controlY = self:_renderControl(control, x + ui(7), controlY, width - ui(14), activeList)
+    end
+    return height
+end
+
+function WindowMethods:_ensureTabboxPack(tabbox)
+    if tabbox._pack then return tabbox._pack end
+    tabbox._pack = {
+        Background = self:_draw("Square", { Filled = true, Color = Library.BackgroundColor, ZIndex = 2 }),
+        Border = self:_draw("Square", { Filled = false, Thickness = 1, Color = Library.OutlineColor, ZIndex = 4 })
+    }
+    return tabbox._pack
+end
+
+function WindowMethods:_renderTabbox(tabbox, x, y, width, activeList)
+    local pack = self:_ensureTabboxPack(tabbox)
+    local active = tabbox.Active
+    local height = ui(25) + (active and controlsHeight(active.Controls) or 0)
+    tabbox._rect = { x = x, y = y, w = width, h = height }
+    pack.Background.Position = Vector2.new(x, y)
+    pack.Background.Size = Vector2.new(width, height)
+    pack.Background.Visible = true
+    pack.Border.Position = Vector2.new(x, y)
+    pack.Border.Size = Vector2.new(width, height)
+    pack.Border.Visible = true
+
+    local count = #tabbox.TabList
+    if count > 0 then
+        local tabWidth = width / count
+        for index, page in ipairs(tabbox.TabList) do
+            if not page._tabPack then
+                page._tabPack = {
+                    Background = self:_draw("Square", { Filled = true, Color = Library.MainColor, ZIndex = 5 }),
+                    Text = self:_draw("Text", { Color = Library.FontColor, Size = Library.FontSize, Outline = true, Center = true, ZIndex = 7 }),
+                    Accent = self:_draw("Square", { Filled = true, Color = Library.AccentColor, ZIndex = 8 })
+                }
+            end
+            local px = x + (index - 1) * tabWidth
+            page._tabRect = { x = px, y = y, w = tabWidth, h = ui(20) }
+            page._tabPack.Background.Position = Vector2.new(px, y)
+            page._tabPack.Background.Size = Vector2.new(tabWidth, ui(20))
+            page._tabPack.Background.Color = page == active and Library.BackgroundColor or Library.MainColor
+            page._tabPack.Background.Visible = true
+            page._tabPack.Text.Text = page.Name
+            page._tabPack.Text.Position = Vector2.new(px + tabWidth / 2, y + ui(5) + TEXT_Y_OFFSET)
+            page._tabPack.Text.Visible = true
+            page._tabPack.Accent.Position = Vector2.new(px, y)
+            page._tabPack.Accent.Size = Vector2.new(tabWidth, 2)
+            page._tabPack.Accent.Visible = page == active
+        end
+    end
+
+    if active then
+        local controlY = y + ui(23)
+        for _, control in ipairs(active.Controls) do
+            controlY = self:_renderControl(control, x + ui(7), controlY, width - ui(14), activeList)
+        end
+    end
+    return height
+end
+
+function WindowMethods:_renderDropdownOverlay(control)
+    if not control or not control._boxRect then return end
+    if not control._listPack then
+        control._listPack = {
+            Background = self:_draw("Square", { Filled = true, Color = Library.BackgroundColor, ZIndex = 30 }),
+            Border = self:_draw("Square", { Filled = false, Thickness = 1, Color = Library.OutlineColor, ZIndex = 31 }),
+            Items = {},
+            Track = self:_draw("Square", { Filled = true, Color = Library.ScrollTrackColor, ZIndex = 32 }),
+            Handle = self:_draw("Square", { Filled = true, Color = Library.ScrollHandleColor, ZIndex = 33 }),
+            Grip = self:_draw("Square", { Filled = true, Color = Library.ScrollHandleColor, ZIndex = 34 })
+        }
+    end
+
+    local pack = control._listPack
+    local total = #control.Values
+    local rows = dropdownRows(control)
+    if rows <= 0 then return end
+
+    local itemHeight = ui(20)
+    local barWidth = 8
+    local gripSize = 9
+    local box = control._boxRect
+    local x = box.x
+    local width = box.w
+    local height = rows * itemHeight + 2
+    local y = box.y + box.h + 1
+    local viewport = workspace.CurrentCamera.ViewportSize
+    if y + height > viewport.Y - 4 and box.y - height - 1 > 0 then
+        y = box.y - height - 1
+    end
+
+    control._listRect = { x = x, y = y, w = width, h = height }
+    control._itemRects = {}
+    control._itemValueIndices = {}
+
+    pack.Background.Position = Vector2.new(x, y)
+    pack.Background.Size = Vector2.new(width, height)
+    pack.Background.Visible = true
+    pack.Border.Position = Vector2.new(x, y)
+    pack.Border.Size = Vector2.new(width, height)
+    pack.Border.Visible = true
+
+    local scrollMax = math.max(0, total - rows)
+    if scrollMax > 0 and readWheel then
+        local wheel = readWheel()
+        if wheel ~= nil then
+            local previous = control._wheelLast
+            local delta = 0
+            if previous == nil then
+                control._wheelLast = wheel
+            elseif wheel == 0 then
+                control._wheelLast = 0
+            elseif previous == 0 then
+                control._wheelLast = wheel
+                delta = wheel
+            elseif wheel ~= previous then
+                control._wheelLast = wheel
+                delta = wheel - previous
+            end
+            local point = self.MousePosition
+            if delta ~= 0 and point
+                and point.X >= x and point.X <= x + width
+                and point.Y >= y and point.Y <= y + height then
+                local ticks = wheelTicks(delta)
+                if ticks ~= 0 then
+                    control._dropScroll = math.floor(clamp((tonumber(control._dropScroll) or 0) + ticks, 0, scrollMax))
+                end
+            end
+        end
+    end
+    control._dropScroll = math.floor(clamp(tonumber(control._dropScroll) or 0, 0, scrollMax))
+    local contentWidth = width - 2 - (scrollMax > 0 and barWidth or 0)
+
+    for index = 1, rows do
+        if not pack.Items[index] then
+            pack.Items[index] = {
+                Background = self:_draw("Square", { Filled = true, Color = Library.BackgroundColor, ZIndex = 32 }),
+                Text = self:_draw("Text", { Color = Library.FontColor, Size = Library.FontSize, Outline = true, ZIndex = 33 })
+            }
+        end
+        local item = pack.Items[index]
+        local valueIndex = control._dropScroll + index
+        local value = control.Values[valueIndex]
+        local itemY = y + 1 + (index - 1) * itemHeight
+        local selected = control.Multi and control.Value[value] == true or (not control.Multi and control.Value == value)
+        control._itemRects[index] = { x = x + 1, y = itemY, w = contentWidth, h = itemHeight }
+        control._itemValueIndices[index] = valueIndex
+        item.Background.Position = Vector2.new(x + 1, itemY)
+        item.Background.Size = Vector2.new(contentWidth, itemHeight)
+        item.Background.Color = selected and Library.MainColor or Library.BackgroundColor
+        item.Background.Visible = true
+        item.Text.Text = (selected and "[x] " or "") .. tostring(value)
+        item.Text.Color = selected and Library.AccentColor or Library.FontColor
+        item.Text.Position = Vector2.new(x + ui(6), itemY + ui(3) + TEXT_Y_OFFSET + 2)
+        item.Text.Visible = true
+    end
+    for index = rows + 1, #pack.Items do
+        pack.Items[index].Background.Visible = false
+        pack.Items[index].Text.Visible = false
+    end
+
+    local trackHeight = height - 2 - gripSize
+    if scrollMax > 0 and trackHeight > 8 then
+        local trackX = x + width - barWidth - 1
+        local trackY = y + 1
+        local handleHeight = math.max(12, math.floor(trackHeight * rows / total))
+        local travel = math.max(1, trackHeight - handleHeight)
+        local handleY = trackY + math.floor(travel * (control._dropScroll / scrollMax) + 0.5)
+        pack.Track.Position = Vector2.new(trackX, trackY)
+        pack.Track.Size = Vector2.new(barWidth, trackHeight)
+        pack.Track.Visible = true
+        pack.Handle.Position = Vector2.new(trackX, handleY)
+        pack.Handle.Size = Vector2.new(barWidth, handleHeight)
+        pack.Handle.Visible = true
+        control._scrollTrackRect = { x = trackX, y = trackY, w = barWidth, h = trackHeight }
+        control._scrollHandleRect = { x = trackX, y = handleY, w = barWidth, h = handleHeight }
+    else
+        pack.Track.Visible = false
+        pack.Handle.Visible = false
+        control._scrollTrackRect = nil
+        control._scrollHandleRect = nil
+    end
+
+    local gripX = x + width - gripSize - 1
+    local gripY = y + height - gripSize - 1
+    pack.Grip.Position = Vector2.new(gripX, gripY)
+    pack.Grip.Size = Vector2.new(gripSize, gripSize)
+    pack.Grip.Visible = true
+    control._gripRect = { x = gripX, y = gripY, w = gripSize, h = gripSize }
+
+    if control._resizeDrag then
+        if ismouse1pressed() then
+            local delta = math.floor(((Mouse.Y - (control._resizeStartY or Mouse.Y)) / itemHeight) + 0.5)
+            control._dropRows = math.floor(clamp((control._resizeStartRows or rows) + delta, math.min(3, total), total))
+        else
+            control._resizeDrag = false
+        end
+    elseif control._scrollDrag then
+        if ismouse1pressed() and control._scrollTrackRect and control._scrollHandleRect then
+            local track = control._scrollTrackRect
+            local handle = control._scrollHandleRect
+            local travel = math.max(1, track.h - handle.h)
+            local relative = clamp((Mouse.Y - track.y - (control._scrollGrab or handle.h / 2)) / travel, 0, 1)
+            control._dropScroll = math.floor(relative * scrollMax + 0.5)
+        else
+            control._scrollDrag = false
+        end
+    end
+end
+
+local COLOR_PICKER = {
+    Width = 250, Height = 236,
+    SVWidth = 180, SVHeight = 104,
+    SVColumns = 45, SVRows = 26,
+    HueSegments = 52
+}
+
+function WindowMethods:_ensureColorPickerPack()
+    if self._colorPickerPack then return self._colorPickerPack end
+    local pack = {
+        Background = self:_draw("Square", { Filled = true, Color = Library.BackgroundColor, ZIndex = 40 }),
+        Border = self:_draw("Square", { Filled = false, Thickness = 1, Color = Library.OutlineColor, ZIndex = 47 }),
+        Header = self:_draw("Text", { Text = "COLOR PICKER", Color = Library.FontColor, Size = Library.FontSize, Outline = true, ZIndex = 48 }),
+        Hint = self:_draw("Text", { Text = "RGB: click a number, type 0-255, press Enter", Color = Library.FontColor, Size = 12, Outline = true, ZIndex = 48 }),
+        Preview = self:_draw("Square", { Filled = true, Color = Color3.new(1, 1, 1), ZIndex = 44, NoTheme = true }),
+        PreviewBorder = self:_draw("Square", { Filled = false, Thickness = 1, Color = Library.Black, ZIndex = 45 }),
+        SVCursor = self:_draw("Square", { Filled = false, Thickness = 2, Color = Color3.new(1, 1, 1), ZIndex = 46, NoTheme = true }),
+        HueCursor = self:_draw("Line", { Thickness = 2, Color = Color3.new(1, 1, 1), ZIndex = 46, NoTheme = true }),
+        SVCells = {}, HueCells = {}, Rows = {}
+    }
+
+    for row = 1, COLOR_PICKER.SVRows do
+        for column = 1, COLOR_PICKER.SVColumns do
+            table.insert(pack.SVCells, self:_draw("Square", { Filled = true, Color = Color3.new(1, 1, 1), ZIndex = 42, NoTheme = true }))
+        end
+    end
+    for index = 1, COLOR_PICKER.HueSegments do
+        local hueCenter = (index - 0.5) / COLOR_PICKER.HueSegments
+        table.insert(pack.HueCells, self:_draw("Square", { Filled = true, Color = hsvToRgb(hueCenter % 1, 1, 1), ZIndex = 42, NoTheme = true }))
+    end
+    for _, channel in ipairs({ "R", "G", "B" }) do
+        pack.Rows[channel] = {
+            Label = self:_draw("Text", { Text = channel, Color = Library.FontColor, Size = Library.FontSize, Outline = true, ZIndex = 45 }),
+            Box = self:_draw("Square", { Filled = true, Color = Library.MainColor, ZIndex = 43 }),
+            BoxBorder = self:_draw("Square", { Filled = false, Thickness = 1, Color = Library.OutlineColor, ZIndex = 45 }),
+            Value = self:_draw("Text", { Color = Library.FontColor, Size = Library.FontSize, Outline = true, Center = true, ZIndex = 46 }),
+            Bar = self:_draw("Square", { Filled = true, Color = Library.MainColor, ZIndex = 43 }),
+            Fill = self:_draw("Square", { Filled = true, Color = Library.AccentColor, ZIndex = 44 }),
+            BarBorder = self:_draw("Square", { Filled = false, Thickness = 1, Color = Library.OutlineColor, ZIndex = 45 })
+        }
+    end
+    self._colorPickerPack = pack
+    return pack
+end
+
+function WindowMethods:_renderColorPickerOverlay(control)
+    if not control or not control._boxRect then return end
+    local pack = self:_ensureColorPickerPack()
+    local viewport = workspace.CurrentCamera.ViewportSize
+    local x = control._boxRect.x + control._boxRect.w - COLOR_PICKER.Width
+    local y = control._boxRect.y + control._boxRect.h + 3
+    if x < 4 then x = 4 end
+    if x + COLOR_PICKER.Width > viewport.X - 4 then x = viewport.X - COLOR_PICKER.Width - 4 end
+    if y + COLOR_PICKER.Height > viewport.Y - 4 then y = control._boxRect.y - COLOR_PICKER.Height - 3 end
+    if y < 4 then y = 4 end
+
+    control._pickerRect = { x = x, y = y, w = COLOR_PICKER.Width, h = COLOR_PICKER.Height }
+    local svX, svY = x + 8, y + 25
+    local hueX, hueY = svX + COLOR_PICKER.SVWidth + 8, svY
+    control._svRect = { x = svX, y = svY, w = COLOR_PICKER.SVWidth, h = COLOR_PICKER.SVHeight }
+    control._hueRect = { x = hueX, y = hueY, w = 16, h = COLOR_PICKER.SVHeight }
+
+    local hue, saturation, value = rgbToHsv(control.Value)
+    if control._pickerHue ~= nil then hue = control._pickerHue else control._pickerHue = hue end
+
+    local refresh = self._visibilityRefresh or pack.ActiveControl ~= control
+    local layoutChanged = pack.LayoutX ~= x or pack.LayoutY ~= y
+    local hueChanged = pack.RenderedHue == nil or math.abs(pack.RenderedHue - hue) > 0.0001
+    pack.ActiveControl = control
+    pack.LayoutX, pack.LayoutY = x, y
+    pack.RenderedHue = hue
+
+    if layoutChanged then
+        pack.Background.Position = Vector2.new(x, y)
+        pack.Background.Size = Vector2.new(COLOR_PICKER.Width, COLOR_PICKER.Height)
+        pack.Border.Position = Vector2.new(x, y)
+        pack.Border.Size = Vector2.new(COLOR_PICKER.Width, COLOR_PICKER.Height)
+        pack.Header.Position = Vector2.new(x + 8, y + 5 + TEXT_Y_OFFSET)
+        pack.Hint.Position = Vector2.new(x + 8, y + 213 + TEXT_Y_OFFSET)
+    end
+    if refresh then
+        pack.Background.Visible = true
+        pack.Border.Visible = true
+        pack.Header.Visible = true
+        pack.Hint.Visible = true
+    end
+
+    local cellW = COLOR_PICKER.SVWidth / COLOR_PICKER.SVColumns
+    local cellH = COLOR_PICKER.SVHeight / COLOR_PICKER.SVRows
+    local cellIndex = 1
+    for row = 1, COLOR_PICKER.SVRows do
+        local cellValue = 1 - ((row - 0.5) / COLOR_PICKER.SVRows)
+        for column = 1, COLOR_PICKER.SVColumns do
+            local cellSaturation = (column - 0.5) / COLOR_PICKER.SVColumns
+            local cell = pack.SVCells[cellIndex]
+            if layoutChanged then
+                cell.Position = Vector2.new(svX + (column - 1) * cellW, svY + (row - 1) * cellH)
+                cell.Size = Vector2.new(math.ceil(cellW) + 1, math.ceil(cellH) + 1)
+            end
+            if hueChanged then cell.Color = hsvToRgb(hue, cellSaturation, cellValue) end
+            if refresh then cell.Visible = true end
+            cellIndex = cellIndex + 1
+        end
+    end
+
+    local hueCellH = COLOR_PICKER.SVHeight / COLOR_PICKER.HueSegments
+    for index, cell in ipairs(pack.HueCells) do
+        if layoutChanged then
+            cell.Position = Vector2.new(hueX, hueY + (index - 1) * hueCellH)
+            cell.Size = Vector2.new(16, hueCellH + 1)
+            local hueCenter = (index - 0.5) / COLOR_PICKER.HueSegments
+            cell.Color = hsvToRgb(hueCenter % 1, 1, 1)
+        end
+        if refresh then cell.Visible = true end
+    end
+
+    local cursorX = svX + saturation * COLOR_PICKER.SVWidth
+    local cursorY = svY + (1 - value) * COLOR_PICKER.SVHeight
+    pack.SVCursor.Position = Vector2.new(cursorX - 3, cursorY - 3)
+    pack.SVCursor.Size = Vector2.new(6, 6)
+    if refresh then pack.SVCursor.Visible = true end
+    local hueYPosition = hueY + hue * COLOR_PICKER.SVHeight
+    pack.HueCursor.From = Vector2.new(hueX - 2, hueYPosition)
+    pack.HueCursor.To = Vector2.new(hueX + 18, hueYPosition)
+    if refresh then pack.HueCursor.Visible = true end
+
+    if layoutChanged then
+        pack.Preview.Position = Vector2.new(x + 222, y + 25)
+        pack.Preview.Size = Vector2.new(20, 20)
+        pack.PreviewBorder.Position = Vector2.new(x + 222, y + 25)
+        pack.PreviewBorder.Size = Vector2.new(20, 20)
+    end
+    pack.Preview.Color = control.Value
+    if refresh then
+        pack.Preview.Visible = true
+        pack.PreviewBorder.Visible = true
+    end
+
+    local values = {
+        R = math.floor(control.Value.R * 255 + 0.5),
+        G = math.floor(control.Value.G * 255 + 0.5),
+        B = math.floor(control.Value.B * 255 + 0.5)
+    }
+    control._rgbRects = {}
+    local channels = { "R", "G", "B" }
+    for index, channel in ipairs(channels) do
+        local rowY = y + 140 + (index - 1) * 24
+        local row = pack.Rows[channel]
+        local boxRect = { x = x + 25, y = rowY, w = 52, h = 18 }
+        local barRect = { x = x + 87, y = rowY + 3, w = 155, h = 12 }
+        control._rgbRects[channel] = { Box = boxRect, Bar = barRect }
+        if layoutChanged then
+            row.Label.Position = Vector2.new(x + 8, rowY + 2 + TEXT_Y_OFFSET)
+            row.Box.Position = Vector2.new(boxRect.x, boxRect.y)
+            row.Box.Size = Vector2.new(boxRect.w, boxRect.h)
+            row.BoxBorder.Position = Vector2.new(boxRect.x, boxRect.y)
+            row.BoxBorder.Size = Vector2.new(boxRect.w, boxRect.h)
+            row.Value.Position = Vector2.new(boxRect.x + boxRect.w / 2, boxRect.y + 4 + TEXT_Y_OFFSET + 2)
+            row.Bar.Position = Vector2.new(barRect.x, barRect.y)
+            row.Bar.Size = Vector2.new(barRect.w, barRect.h)
+            row.Fill.Position = Vector2.new(barRect.x + 1, barRect.y + 1)
+            row.BarBorder.Position = Vector2.new(barRect.x, barRect.y)
+            row.BarBorder.Size = Vector2.new(barRect.w, barRect.h)
+        end
+        row.BoxBorder.Color = self.ColorInput and self.ColorInput.Control == control and self.ColorInput.Channel == channel and Library.AccentColor or Library.OutlineColor
+        local displayValue = tostring(values[channel])
+        if self.ColorInput and self.ColorInput.Control == control and self.ColorInput.Channel == channel then
+            displayValue = self.ColorInput.Buffer .. "_"
+        end
+        row.Value.Text = displayValue
+        row.Fill.Size = Vector2.new(math.max(0, (barRect.w - 2) * values[channel] / 255), barRect.h - 2)
+        if refresh then
+            row.Label.Visible = true
+            row.Box.Visible = true
+            row.BoxBorder.Visible = true
+            row.Value.Visible = true
+            row.Bar.Visible = true
+            row.Fill.Color = channel == "R" and Color3.fromRGB(255, 70, 70)
+                or channel == "G" and Color3.fromRGB(70, 255, 100)
+                or Color3.fromRGB(70, 130, 255)
+            row.Fill.Visible = true
+            row.BarBorder.Visible = true
+        end
+    end
+end
+
+function WindowMethods:_render()
+    self:_ensureFrame()
+    self._visibilityRefresh = false
+    local shouldDraw = self.Visible and Library.Toggled and not Library._unloaded
+    if not shouldDraw then
+        if not self._allHidden then
+            for _, object in ipairs(self._drawings) do object.Visible = false end
+            self._allHidden = true
+        end
+        return
+    end
+
+    if self._allHidden then
+        self._allHidden = false
+        self._visibilityDirty = true
+    end
+
+    -- Only clear stale drawings after a structural visibility change. Clearing
+    -- every frame made Matcha visibly flicker and generated heavy property traffic.
+    if self._visibilityDirty then
+        for _, object in ipairs(self._drawings) do object.Visible = false end
+        self._visibilityDirty = false
+        self._visibilityRefresh = true
+    end
+
+    self.MousePosition = Vector2.new(Mouse.X, Mouse.Y)
+    local position, size = self.Position, self.Size
+    local frame = self.Frame
+
+    frame.Background.Position = position
+    frame.Background.Size = size
+    frame.Background.Visible = not Library.GradientEnabled
+    for index, strip in ipairs(frame.Gradient) do
+        if Library.GradientEnabled then
+            local count = #frame.Gradient
+            local stripHeight = size.Y / count
+            strip.Position = Vector2.new(position.X + 1, position.Y + (index - 1) * stripHeight + 1)
+            strip.Size = Vector2.new(size.X - 2, math.ceil(stripHeight) + 1)
+            strip.Color = lerpColor(Library.GradientTopColor, Library.GradientBottomColor, (index - 0.5) / count)
+            strip.Visible = true
+        else
+            strip.Visible = false
+        end
+    end
+    frame.Header.Position = Vector2.new(position.X + 1, position.Y + 1)
+    frame.Header.Size = Vector2.new(size.X - 2, ui(24))
+    frame.Header.Visible = true
+    frame.Border.Position = position
+    frame.Border.Size = Vector2.new(size.X, size.Y - 1)
+    frame.Border.Visible = true
+    frame.InnerBorder.Position = Vector2.new(position.X + 1, position.Y + 1)
+    frame.InnerBorder.Size = Vector2.new(size.X - 2, size.Y - 2)
+    frame.InnerBorder.Visible = true
+    frame.BottomBorder.From = Vector2.new(position.X, position.Y + size.Y - 1)
+    frame.BottomBorder.To = Vector2.new(position.X + size.X - 1, position.Y + size.Y - 1)
+    frame.BottomBorder.Visible = true
+    frame.BottomInnerBorder.From = Vector2.new(position.X + 1, position.Y + size.Y - 2)
+    frame.BottomInnerBorder.To = Vector2.new(position.X + size.X - 2, position.Y + size.Y - 2)
+    frame.BottomInnerBorder.Visible = true
+    frame.Accent.Position = Vector2.new(position.X + 1, position.Y + 1)
+    frame.Accent.Size = Vector2.new(size.X - 2, 2)
+    frame.Accent.Visible = true
+    frame.Title.Text = self.Title
+    frame.Title.Position = Vector2.new(position.X + ui(7), position.Y + ui(6) + TEXT_Y_OFFSET)
+    frame.Title.Visible = true
+    local hat = frame.SantaHat
+    if hat then
+        local x, y = round(position.X + size.X), round(position.Y)
+        local moved = hat.x ~= x or hat.y ~= y
+        if moved or self._visibilityRefresh then
+            for _, part in ipairs(hat) do
+                if moved then part.object.Position = Vector2.new(x + part.dx, y + part.dy) end
+                part.object.Visible = true
+            end
+            hat.x, hat.y = x, y
+        end
+    end
+    frame.FPS.Text = "FPS: " .. tostring(self._displayFPS or 0)
+    frame.FPS.Position = Vector2.new(position.X + size.X - ui(58) - (hat and 60 or 0), position.Y + ui(6) + TEXT_Y_OFFSET)
+    frame.FPS.Visible = Library.ShowFPS
+    frame.TabLine.From = Vector2.new(position.X + 1, position.Y + ui(48))
+    frame.TabLine.To = Vector2.new(position.X + size.X - 1, position.Y + ui(48))
+    frame.TabLine.Visible = true
+    if self.Dragging and self.DragPreviewPosition then
+        frame.DragWireframe.Position = self.DragPreviewPosition
+        frame.DragWireframe.Size = size
+        frame.DragWireframe.Visible = true
+    else
+        frame.DragWireframe.Visible = false
+    end
+
+    self._headerRect = { x = position.X, y = position.Y, w = size.X, h = ui(24) }
+    local tabCount = #self.TabList
+    if tabCount > 0 then
+        local tabWidth = (size.X - ui(12)) / tabCount
+        for index, tab in ipairs(self.TabList) do
+            local pack = self:_ensureTabPack(tab)
+            local x = position.X + ui(6) + (index - 1) * tabWidth
+            tab._rect = { x = x, y = position.Y + ui(27), w = tabWidth, h = ui(20) }
+            pack.Background.Position = Vector2.new(x, position.Y + ui(27))
+            pack.Background.Size = Vector2.new(tabWidth, ui(20))
+            pack.Background.Color = tab == self.ActiveTab and Library.MainColor or Library.BackgroundColor
+            pack.Background.Visible = true
+            pack.Text.Text = tab.Name
+            pack.Text.Position = Vector2.new(x + tabWidth / 2, position.Y + ui(32) + TEXT_Y_OFFSET + TAB_TEXT_Y_OFFSET)
+            pack.Text.Visible = true
+            pack.Accent.Position = Vector2.new(x, position.Y + 27)
+            pack.Accent.Size = Vector2.new(tabWidth, 2)
+            pack.Accent.Visible = tab == self.ActiveTab
+        end
+    end
+
+    self._activeControls = {}
+    self._activeTabboxPages = {}
+    local activeTab = self.ActiveTab
+    if activeTab then
+        local gap = ui(8)
+        local columnWidth = math.floor((size.X - ui(24)) / 2)
+        local leftX = position.X + ui(8)
+        local rightX = leftX + columnWidth + gap
+        local leftY = position.Y + ui(56)
+        local rightY = position.Y + ui(56)
+
+        for _, group in ipairs(activeTab.Groups) do
+            if group.Side == 1 then
+                local height = self:_renderGroup(group, leftX, leftY, columnWidth, self._activeControls)
+                leftY = leftY + height + ui(8)
+            else
+                local height = self:_renderGroup(group, rightX, rightY, columnWidth, self._activeControls)
+                rightY = rightY + height + ui(8)
+            end
+        end
+
+        for _, tabbox in ipairs(activeTab.TabboxesList) do
+            if tabbox.Side == 1 then
+                local height = self:_renderTabbox(tabbox, leftX, leftY, columnWidth, self._activeControls)
+                leftY = leftY + height + ui(8)
+            else
+                local height = self:_renderTabbox(tabbox, rightX, rightY, columnWidth, self._activeControls)
+                rightY = rightY + height + ui(8)
+            end
+            for _, page in ipairs(tabbox.TabList) do table.insert(self._activeTabboxPages, { Box = tabbox, Page = page }) end
+        end
+    end
+
+    if self.OpenDropdown then self:_renderDropdownOverlay(self.OpenDropdown) end
+    if self.OpenColorPicker then self:_renderColorPickerOverlay(self.OpenColorPicker) end
+    self._visibilityRefresh = false
+end
+
+function WindowMethods:_handleDropdownClick(mousePosition)
+    local control = self.OpenDropdown
+    if not control then return false end
+    if control._gripRect and inside(mousePosition, control._gripRect) then
+        control._resizeDrag = true
+        control._resizeStartY = mousePosition.Y
+        control._resizeStartRows = dropdownRows(control)
+        control._scrollDrag = false
+        return true
+    end
+    if control._scrollTrackRect and inside(mousePosition, control._scrollTrackRect) then
+        local track = control._scrollTrackRect
+        local handle = control._scrollHandleRect
+        local scrollMax = math.max(0, #control.Values - dropdownRows(control))
+        if handle and inside(mousePosition, handle) then
+            control._scrollGrab = mousePosition.Y - handle.y
+        else
+            control._scrollGrab = handle and handle.h / 2 or 5
+            local travel = math.max(1, track.h - (handle and handle.h or 10))
+            local relative = clamp((mousePosition.Y - track.y - control._scrollGrab) / travel, 0, 1)
+            control._dropScroll = math.floor(relative * scrollMax + 0.5)
+        end
+        control._scrollDrag = true
+        control._resizeDrag = false
+        return true
+    end
+    for index, rect in ipairs(control._itemRects or {}) do
+        if inside(mousePosition, rect) then
+            local valueIndex = control._itemValueIndices and control._itemValueIndices[index] or index
+            if valueIndex and control.Values[valueIndex] ~= nil then
+                control._pendingPick = { valueIndex = valueIndex, y = mousePosition.Y }
+                control._listDrag = nil
+                control._scrollDrag = false
+                control._resizeDrag = false
+            end
+            return true
+        end
+    end
+    if inside(mousePosition, control._listRect) then
+        control._listDrag = { y = mousePosition.Y, start = tonumber(control._dropScroll) or 0 }
+        control._pendingPick = nil
+        return true
+    end
+    if not inside(mousePosition, control._listRect) and not inside(mousePosition, control._boxRect) then
+        self.OpenDropdown = nil
+        self._visibilityDirty = true
+    end
+    return false
+end
+
+function WindowMethods:_commitDropdownValue(control, valueIndex)
+    local value = control.Values[valueIndex]
+    if value == nil then return end
+    if control.Multi then
+        control.Value[value] = not (control.Value[value] == true)
+    else
+        control.Value = value
+        self.OpenDropdown = nil
+    end
+    self._visibilityDirty = true
+    safeCallback(control.Callback, control.Value)
+    safeCallback(control.Changed, control.Value)
+end
+
+function WindowMethods:_updateDropdownDrag(mousePosition, mouseDown)
+    local control = self.OpenDropdown
+    if not control then return false end
+    local pick = control._pendingPick
+    if pick then
+        if not mouseDown then
+            control._pendingPick = nil
+            self:_commitDropdownValue(control, pick.valueIndex)
+            return true
+        end
+        if math.abs(mousePosition.Y - pick.y) > 4 then
+            control._listDrag = { y = pick.y, start = tonumber(control._dropScroll) or 0 }
+            control._pendingPick = nil
+        else
+            return true
+        end
+    end
+    local drag = control._listDrag
+    if drag then
+        if mouseDown then
+            local itemHeight = ui(20)
+            local scrollMax = math.max(0, #control.Values - dropdownRows(control))
+            local shift = math.floor((mousePosition.Y - drag.y) / itemHeight + 0.5)
+            control._dropScroll = math.floor(clamp(drag.start - shift, 0, scrollMax))
+            return true
+        end
+        control._listDrag = nil
+    end
+    return false
+end
+
+function WindowMethods:_updateDropdownKeys()
+    local control = self.OpenDropdown
+    if not control then return false end
+    if type(iskeypressed) ~= "function" then return false end
+    local scrollMax = math.max(0, #control.Values - dropdownRows(control))
+    if scrollMax <= 0 then return false end
+    local state = control._keyState
+    if not state then
+        state = {}
+        control._keyState = state
+    end
+    local function pressed(vk)
+        local ok, value = pcall(iskeypressed, vk)
+        local down = ok and value == true
+        local was = state[vk] == true
+        state[vk] = down
+        return down and not was
+    end
+    local up = pressed(0x26)
+    local downKey = pressed(0x28)
+    local pageUp = pressed(0x21)
+    local pageDown = pressed(0x22)
+    local current = tonumber(control._dropScroll) or 0
+    local target = current
+    local page = dropdownRows(control)
+    if up then target = target - 1 end
+    if downKey then target = target + 1 end
+    if pageUp then target = target - page end
+    if pageDown then target = target + page end
+    if target ~= current then
+        control._dropScroll = math.floor(clamp(target, 0, scrollMax))
+        return true
+    end
+    return false
+end
+
+function WindowMethods:_setColorChannel(control, channel, numberValue)
+    local r = math.floor(control.Value.R * 255 + 0.5)
+    local g = math.floor(control.Value.G * 255 + 0.5)
+    local b = math.floor(control.Value.B * 255 + 0.5)
+    numberValue = clamp(math.floor((tonumber(numberValue) or 0) + 0.5), 0, 255)
+    if channel == "R" then r = numberValue end
+    if channel == "G" then g = numberValue end
+    if channel == "B" then b = numberValue end
+    control._pickerHue = nil
+    control:SetValueRGB(Color3.fromRGB(r, g, b), control.Transparency)
+end
+
+function WindowMethods:_updateColorDrag(mousePosition, mouseDown)
+    local drag = self.ColorDrag
+    if not drag then return end
+    if not mouseDown then self.ColorDrag = nil return end
+    local control = drag.Control
+    if not control or self.OpenColorPicker ~= control then self.ColorDrag = nil return end
+
+    if drag.Kind == "SV" and control._svRect then
+        local saturation = clamp((mousePosition.X - control._svRect.x) / control._svRect.w, 0, 1)
+        local value = 1 - clamp((mousePosition.Y - control._svRect.y) / control._svRect.h, 0, 1)
+        local hue = control._pickerHue or 0
+        control:SetValueRGB(hsvToRgb(hue, saturation, value), control.Transparency)
+    elseif drag.Kind == "Hue" and control._hueRect then
+        local hue = clamp((mousePosition.Y - control._hueRect.y) / control._hueRect.h, 0, 0.9999)
+        local _, saturation, value = rgbToHsv(control.Value)
+        control._pickerHue = hue
+        control:SetValueRGB(hsvToRgb(hue, saturation, value), control.Transparency)
+    elseif drag.Kind == "RGB" and control._rgbRects and control._rgbRects[drag.Channel] then
+        local rect = control._rgbRects[drag.Channel].Bar
+        local percent = clamp((mousePosition.X - rect.x) / rect.w, 0, 1)
+        self:_setColorChannel(control, drag.Channel, percent * 255)
+    end
+end
+
+function WindowMethods:_startColorInput(control, channel)
+    local current = channel == "R" and control.Value.R or channel == "G" and control.Value.G or control.Value.B
+    self.ColorInput = {
+        Control = control, Channel = channel,
+        Buffer = tostring(math.floor(current * 255 + 0.5)),
+        Replace = true, Ready = false, Keys = {}
+    }
+end
+
+function WindowMethods:_finishColorInput(applyValue)
+    local input = self.ColorInput
+    if not input then return end
+    if applyValue and input.Buffer ~= "" then
+        self:_setColorChannel(input.Control, input.Channel, tonumber(input.Buffer) or 0)
+    end
+    self.ColorInput = nil
+end
+
+function WindowMethods:_updateColorInput(mouseDown)
+    local input = self.ColorInput
+    if not input then return false end
+    if not input.Ready then
+        if not mouseDown then input.Ready = true end
+        return true
+    end
+
+    local function pressedOnce(code)
+        local pressed = iskeypressed(code)
+        local once = pressed and not input.Keys[code]
+        input.Keys[code] = pressed
+        return once
+    end
+
+    if pressedOnce(0x1B) then self:_finishColorInput(false) return true end
+    if pressedOnce(0x0D) then self:_finishColorInput(true) return true end
+    if pressedOnce(0x08) then
+        input.Buffer = string.sub(input.Buffer, 1, math.max(0, #input.Buffer - 1))
+        input.Replace = false
+    end
+    for code = 0x30, 0x39 do
+        if pressedOnce(code) then
+            local digit = string.char(code)
+            if input.Replace then input.Buffer = digit else input.Buffer = input.Buffer .. digit end
+            input.Replace = false
+            if #input.Buffer > 3 then input.Buffer = string.sub(input.Buffer, 1, 3) end
+        end
+    end
+    return true
+end
+
+function WindowMethods:_handleColorPickerClick(mousePosition)
+    local control = self.OpenColorPicker
+    if not control then return false end
+
+    if inside(mousePosition, control._svRect) then
+        self.ColorDrag = { Control = control, Kind = "SV" }
+        self:_updateColorDrag(mousePosition, true)
+        return true
+    end
+    if inside(mousePosition, control._hueRect) then
+        self.ColorDrag = { Control = control, Kind = "Hue" }
+        self:_updateColorDrag(mousePosition, true)
+        return true
+    end
+    for _, channel in ipairs({ "R", "G", "B" }) do
+        local rects = control._rgbRects and control._rgbRects[channel]
+        if rects and inside(mousePosition, rects.Box) then
+            self:_startColorInput(control, channel)
+            return true
+        end
+        if rects and inside(mousePosition, rects.Bar) then
+            self.ColorDrag = { Control = control, Kind = "RGB", Channel = channel }
+            self:_updateColorDrag(mousePosition, true)
+            return true
+        end
+    end
+    if inside(mousePosition, control._pickerRect) then return true end
+    if inside(mousePosition, control._boxRect) then
+        self.OpenColorPicker = nil
+        self.ColorInput = nil
+        self._visibilityDirty = true
+        return true
+    end
+
+    self.OpenColorPicker = nil
+    self.ColorInput = nil
+    self.ColorDrag = nil
+    self._visibilityDirty = true
+    return false
+end
+
+function WindowMethods:_startKeyCapture(control)
+    self.CaptureKey = control
+    self.CaptureReady = false
+end
+
+function WindowMethods:_updateKeyCapture()
+    local control = self.CaptureKey
+    if not control then return false end
+    if not self.CaptureReady then
+        if not ismouse1pressed() then self.CaptureReady = true end
+        return true
+    end
+
+    local chosen = nil
+    if ismouse2pressed() then chosen = "MB2" end
+    if not chosen then
+        for code = 1, 255 do
+            if iskeypressed(code) then chosen = keyName(code); break end
+        end
+    end
+    if chosen then
+        if chosen == "Escape" then chosen = "None" end
+        control.Value = chosen
+        safeCallback(control.Callback, control.Value)
+        safeCallback(control.Changed, control.Value)
+        self.CaptureKey = nil
+        self.CaptureReady = false
+    end
+    return true
+end
+
+function WindowMethods:_updateInputCapture()
+    local control = self.CaptureInput
+    if not control then return false end
+    if not self.CaptureReady then
+        if not ismouse1pressed() then self.CaptureReady = true end
+        return true
+    end
+
+    self._inputKeys = self._inputKeys or {}
+    local enter = iskeypressed(0x0D)
+    if enter and not self._inputKeys[0x0D] then
+        self.CaptureInput = nil
+        safeCallback(control.Callback, control.Value)
+        safeCallback(control.Changed, control.Value)
+        self._inputKeys[0x0D] = true
+        return true
+    end
+    self._inputKeys[0x0D] = enter
+
+    local backspace = iskeypressed(0x08)
+    if backspace and not self._inputKeys[0x08] then
+        control.Value = string.sub(control.Value, 1, math.max(0, #control.Value - 1))
+        if not control.Finished then safeCallback(control.Callback, control.Value) end
+    end
+    self._inputKeys[0x08] = backspace
+
+    local space = iskeypressed(0x20)
+    if space and not self._inputKeys[0x20] and not control.Numeric then
+        control.Value = control.Value .. " "
+        if not control.Finished then safeCallback(control.Callback, control.Value) end
+    end
+    self._inputKeys[0x20] = space
+
+    for code = 0x30, 0x5A do
+        local valid = (code >= 0x30 and code <= 0x39) or (code >= 0x41 and code <= 0x5A and not control.Numeric)
+        if valid then
+            local pressed = iskeypressed(code)
+            if pressed and not self._inputKeys[code] then
+                control.Value = control.Value .. string.char(code)
+                if not control.Finished then safeCallback(control.Callback, control.Value) end
+            end
+            self._inputKeys[code] = pressed
+        end
+    end
+    return true
+end
+
+function WindowMethods:_updateKeyPickers()
+    local reservedMenuCode = nil
+    for _, picker in ipairs(Library.KeyPickerList) do
+        if picker.Window == self and picker.IsMenuKey then
+            reservedMenuCode = keyCode(picker.Value)
+            break
+        end
+    end
+    for _, picker in ipairs(Library.KeyPickerList) do
+        if picker.Window == self and picker ~= self.CaptureKey then
+            local state = picker:GetState()
+            -- The menu key is reserved. A feature bound to the same key must not
+            -- fire when the user only intends to hide or show the interface.
+            if reservedMenuCode and not picker.IsMenuKey and keyCode(picker.Value) == reservedMenuCode then
+                picker.LastState = state
+            else
+            if picker.Mode == "Always" then state = true end
+
+            if picker.Mode == "Hold" then
+                if picker.Attached and picker.SyncToggleState and picker.Attached.Value ~= state then
+                    picker.Attached:SetValue(state)
+                end
+                if state ~= picker.LastState then safeCallback(picker.Callback, state) end
+            elseif picker.Mode == "Toggle" then
+                if state and not picker.LastState then
+                    if picker.Attached and picker.SyncToggleState then picker.Attached:SetValue(not picker.Attached.Value) end
+                    safeCallback(picker.Callback, true)
+                    safeCallback(picker.Clicked, true)
+                end
+            elseif picker.Mode == "Always" and not picker.LastState then
+                safeCallback(picker.Callback, true)
+            end
+            picker.LastState = state
+            end
+        end
+    end
+end
+
+function WindowMethods:Step()
+    if self.Destroyed or Library._unloaded then return end
+    local now = os.clock()
+    self._fpsFrames = (self._fpsFrames or 0) + 1
+    self._fpsStarted = self._fpsStarted or now
+    if now - self._fpsStarted >= 0.5 then
+        self._displayFPS = math.floor(self._fpsFrames / (now - self._fpsStarted) + 0.5)
+        self._fpsFrames, self._fpsStarted = 0, now
+    end
+    if Library.RainbowEnabled then
+        Library:SetAccentColor(hsvToRgb((os.clock() * Library.RainbowSpeed) % 1, 0.9, 1))
+    end
+    self:_render()
+
+    local mousePosition = self.MousePosition or Vector2.new(Mouse.X, Mouse.Y)
+    local mouseDown = ismouse1pressed()
+    local mouseClick = mouseDown and not self.LastMouseDown
+
+    self:_updateKeyPickers()
+
+    if not self.Visible or not Library.Toggled then
+        self.LastMouseDown = mouseDown
+        return
+    end
+    if Library._inputBlockMouse then
+        if not mouseDown then Library._inputBlockMouse = false end
+        self.LastMouseDown = mouseDown
+        return
+    end
+    local blocker = Library.WindowAt and Library:WindowAt(mousePosition, self)
+    if blocker and (blocker.ZBase or 0) > (self.ZBase or 0) then
+        self.LastMouseDown = mouseDown
+        return
+    end
+
+    self:_updateDropdownDrag(mousePosition, mouseDown)
+    self:_updateDropdownKeys()
+    self:_updateColorDrag(mousePosition, mouseDown)
+    if self:_updateColorInput(mouseDown) then self.LastMouseDown = mouseDown return end
+    if self:_updateKeyCapture() then self.LastMouseDown = mouseDown return end
+    if self:_updateInputCapture() then self.LastMouseDown = mouseDown return end
+
+    if self.SliderDrag then
+        if mouseDown then
+            local control = self.SliderDrag
+            local rect = control._barRect
+            if rect then
+                local percent = clamp((mousePosition.X - rect.x) / rect.w, 0, 1)
+                control:SetValue(control.Min + (control.Max - control.Min) * percent)
+            end
+        else
+            self.SliderDrag = nil
+        end
+    end
+
+    if self.Dragging then
+        if mouseDown then
+            local dx = mousePosition.X - self.DragStartMouse.X
+            local dy = mousePosition.Y - self.DragStartMouse.Y
+            self.DragPreviewPosition = Vector2.new(self.DragStartPosition.X + dx, self.DragStartPosition.Y + dy)
+        else
+            if self.DragPreviewPosition then self.Position = self.DragPreviewPosition end
+            self.Dragging = false
+            self.DragPreviewPosition = nil
+            if self.Frame and self.Frame.DragWireframe then self.Frame.DragWireframe.Visible = false end
+            self._visibilityDirty = true
+        end
+    end
+
+    if mouseClick then
+        if self:_handleDropdownClick(mousePosition) then self.LastMouseDown = mouseDown return end
+        if self:_handleColorPickerClick(mousePosition) then self.LastMouseDown = mouseDown return end
+
+        for _, tab in ipairs(self.TabList) do
+            if inside(mousePosition, tab._rect) then
+                self.ActiveTab = tab
+                self.OpenDropdown = nil
+                self.OpenColorPicker = nil
+                self.ColorInput = nil
+                self._visibilityDirty = true
+                self.LastMouseDown = mouseDown
+                return
+            end
+        end
+
+        for _, entry in ipairs(self._activeTabboxPages or {}) do
+            if inside(mousePosition, entry.Page._tabRect) then
+                entry.Box.Active = entry.Page
+                self.OpenDropdown = nil
+                self.OpenColorPicker = nil
+                self.ColorInput = nil
+                self._visibilityDirty = true
+                self.LastMouseDown = mouseDown
+                return
+            end
+        end
+
+        local handled = false
+        for _, control in ipairs(self._activeControls or {}) do
+            if not handled and inside(mousePosition, control._rect) then
+                if control.Type == "Toggle" then
+                    control:SetValue(not control.Value)
+                    handled = true
+                elseif control.Type == "Button" then
+                    safeCallback(control.Callback)
+                    safeCallback(control.Clicked)
+                    handled = true
+                elseif control.Type == "Slider" and inside(mousePosition, control._barRect) then
+                    self.SliderDrag = control
+                    local percent = clamp((mousePosition.X - control._barRect.x) / control._barRect.w, 0, 1)
+                    control:SetValue(control.Min + (control.Max - control.Min) * percent)
+                    handled = true
+                elseif control.Type == "Dropdown" and inside(mousePosition, control._boxRect) then
+                    self.OpenDropdown = self.OpenDropdown == control and nil or control
+                    if self.OpenDropdown then
+                        self.OpenDropdown._wheelLast = readWheel and readWheel() or nil
+                        self.OpenDropdown._keyState = nil
+                        self.OpenDropdown._listDrag = nil
+                        self.OpenDropdown._pendingPick = nil
+                        self.OpenDropdown._scrollDrag = false
+                        self.OpenDropdown._resizeDrag = false
+                    end
+                    self.OpenColorPicker = nil
+                    self.ColorInput = nil
+                    self._visibilityDirty = true
+                    handled = true
+                elseif control.Type == "Input" and inside(mousePosition, control._boxRect) then
+                    self.CaptureInput = control
+                    self.CaptureReady = false
+                    handled = true
+                elseif control.Type == "KeyPicker" and inside(mousePosition, control._boxRect) then
+                    self:_startKeyCapture(control)
+                    handled = true
+                elseif control.Type == "ColorPicker" and inside(mousePosition, control._boxRect) then
+                    self.OpenColorPicker = self.OpenColorPicker == control and nil or control
+                    self.OpenDropdown = nil
+                    self.ColorInput = nil
+                    self.ColorDrag = nil
+                    if self.OpenColorPicker then
+                        local hue = rgbToHsv(control.Value)
+                        control._pickerHue = hue
+                    end
+                    self._visibilityDirty = true
+                    handled = true
+                end
+            end
+        end
+
+        if not handled and inside(mousePosition, self._headerRect) then
+            self.Dragging = true
+            self.DragStartMouse = mousePosition
+            self.DragStartPosition = self.Position
+            self.DragPreviewPosition = self.Position
+        end
+    end
+
+    self.LastMouseDown = mouseDown
+end
+
+function WindowMethods:SetWindowTitle(title)
+    self.Title = tostring(title or "")
+    return self
+end
+
+function WindowMethods:AddTab(name)
+    name = tostring(name or ("Tab " .. tostring(#self.TabList + 1)))
+    if name == "Settings" and self._settingsTab then return self._settingsTab end
+    local tab = setmetatable({
+        Name = name,
+        Window = self, Groups = {}, Groupboxes = {}, Tabboxes = {}, TabboxesList = {},
+        LayoutOrder = #self.TabList + 1
+    }, TabMethods)
+    if self._settingsTab and not self._creatingSettings then
+        table.insert(self.TabList, #self.TabList, tab)
+        self._hasUserTab = true
+        if self.ActiveTab == self._settingsTab then self.ActiveTab = tab end
+    else
+        table.insert(self.TabList, tab)
+    end
+    for index, listedTab in ipairs(self.TabList) do listedTab.LayoutOrder = index end
+    self.Tabs[tab.Name] = tab
+    if not self.ActiveTab then self.ActiveTab = tab end
+    return tab
+end
+
+function WindowMethods:_centerOnScreen()
+    pcall(function()
+        local viewport = workspace.CurrentCamera.ViewportSize
+        self.Position = Vector2.new((viewport.X - self.Size.X) / 2, (viewport.Y - self.Size.Y) / 2)
+    end)
+    return self
+end
+
+function WindowMethods:_buildSettingsTab(defaultWidth, defaultHeight)
+    self._creatingSettings = true
+    local tab = self:AddTab("Settings")
+    self._creatingSettings = false
+    self._settingsTab = tab
+
+    local suffix = tostring(#Library.Windows + 1)
+    self._settingsSuffix = suffix
+    local appearance = tab:AddLeftGroupbox("Appearance")
+    appearance:AddColorPicker("UESettingsAccent" .. suffix, {
+        Text = "Accent Color",
+        Default = Library.StaticAccentColor,
+        Callback = function(color)
+            Library.StaticAccentColor = color
+            if not Library.RainbowEnabled then Library:SetAccentColor(color) end
+            self._visibilityDirty = true
+        end
+    })
+    appearance:AddToggle("UESettingsRainbow" .. suffix, {
+        Text = "Rainbow Mode",
+        Default = Library.RainbowEnabled,
+        Callback = function(value)
+            Library.RainbowEnabled = value
+            if not value then Library:SetAccentColor(Library.StaticAccentColor) end
+            self._visibilityDirty = true
+        end
+    })
+    appearance:AddSlider("UESettingsRainbowSpeed" .. suffix, {
+        Text = "Rainbow Speed", Min = 0.03, Max = 1, Default = Library.RainbowSpeed,
+        Rounding = 2, Callback = function(value) Library.RainbowSpeed = value end
+    })
+    appearance:AddColorPicker("UESettingsBackground" .. suffix, {
+        Text = "UI Background", Default = Library.BackgroundColor,
+        Callback = function(color) Library:SetThemeColor("BackgroundColor", color) self._visibilityDirty = true end
+    })
+    appearance:AddColorPicker("UESettingsPanels" .. suffix, {
+        Text = "Panel Color", Default = Library.MainColor,
+        Callback = function(color) Library:SetThemeColor("MainColor", color) self._visibilityDirty = true end
+    })
+    appearance:AddColorPicker("UESettingsText" .. suffix, {
+        Text = "Text Color", Default = Library.FontColor,
+        Callback = function(color) Library:SetThemeColor("FontColor", color) self._visibilityDirty = true end
+    })
+    appearance:AddColorPicker("UESettingsOutline" .. suffix, {
+        Text = "Outline Color", Default = Library.OutlineColor,
+        Callback = function(color) Library:SetThemeColor("OutlineColor", color) self._visibilityDirty = true end
+    })
+    appearance:AddToggle("UESettingsGradient" .. suffix, {
+        Text = "Gradient UI", Default = Library.GradientEnabled,
+        Callback = function(value) Library.GradientEnabled = value self._visibilityDirty = true end
+    })
+    appearance:AddColorPicker("UESettingsGradientTop" .. suffix, {
+        Text = "Gradient Top", Default = Library.GradientTopColor,
+        Callback = function(color) Library.GradientTopColor = color end
+    })
+    appearance:AddColorPicker("UESettingsGradientBottom" .. suffix, {
+        Text = "Gradient Bottom", Default = Library.GradientBottomColor,
+        Callback = function(color) Library.GradientBottomColor = color end
+    })
+
+    local sizing = tab:AddRightGroupbox("Window")
+    sizing:AddSlider("UESettingsWidth" .. suffix, {
+        Text = "Width", Min = 380, Max = 1000, Default = defaultWidth,
+        Rounding = 0, Suffix = " px", Callback = function(value)
+            self.Size = Vector2.new(value, self.Size.Y)
+            self._visibilityDirty = true
+        end
+    })
+    sizing:AddSlider("UESettingsHeight" .. suffix, {
+        Text = "Height", Min = 300, Max = 1000, Default = defaultHeight,
+        Rounding = 0, Suffix = " px", Callback = function(value)
+            self.Size = Vector2.new(self.Size.X, value)
+            self._visibilityDirty = true
+        end
+    })
+    sizing:AddButton({ Text = "Center Window", Func = function() self:_centerOnScreen() end })
+    sizing:AddButton({ Text = "Reset Size", Func = function()
+        self.Size = Vector2.new(defaultWidth, defaultHeight)
+        Options["UESettingsWidth" .. suffix]:SetValue(defaultWidth)
+        Options["UESettingsHeight" .. suffix]:SetValue(defaultHeight)
+        self:_centerOnScreen()
+        self._visibilityDirty = true
+    end })
+
+    local controls = tab:AddRightGroupbox("Controls")
+    local menuPicker = controls:AddKeyPicker("UESettingsMenuKey" .. suffix, {
+        Text = "Show / Hide UI", Default = "End", Mode = "Toggle",
+        Callback = function(pressed) if pressed then self:Toggle() end end
+    })
+    menuPicker.IsMenuKey = true
+    local panicPicker = controls:AddKeyPicker("UESettingsPanicKey" .. suffix, {
+        Text = "Panic Key", Default = "None", Mode = "Toggle",
+        Callback = function(pressed)
+            if not pressed then return end
+            for _, toggle in pairs(Toggles) do
+                if toggle and toggle.Type == "Toggle" then toggle:SetValue(false) end
+            end
+            self:Hide()
+        end
+    })
+    panicPicker.IsPanicKey = true
+    controls:AddButton({ Text = "Unload UI", Func = function() Library:Unload() end })
+
+    local extras = tab:AddLeftGroupbox("Display & Performance")
+    extras:AddSlider("UESettingsOpacity" .. suffix, {
+        Text = "UI Opacity", Min = 0.2, Max = 1, Default = Library.UIOpacity,
+        Rounding = 2, Callback = function(value) Library:SetOpacity(value) end
+    })
+    extras:AddToggle("UESettingsCompact" .. suffix, {
+        Text = "Compact Mode", Default = Library.CompactMode,
+        Callback = function(value)
+            Library.CompactMode, UI_COMPACT = value, value
+            self._visibilityDirty = true
+        end
+    })
+    extras:AddToggle("UESettingsPerformance" .. suffix, {
+        Text = "Performance Mode", Default = Library.PerformanceMode,
+        Callback = function(value) Library.PerformanceMode = value end
+    })
+    extras:AddToggle("UESettingsShowFPS" .. suffix, {
+        Text = "Show FPS", Default = Library.ShowFPS,
+        Callback = function(value) Library.ShowFPS = value self._visibilityDirty = true end
+    })
+
+    local profiles = tab:AddRightGroupbox("Configs")
+    local configFolder = tostring(Library.ConfigFolder or "ue_matcha_configs")
+    local selectedConfig = ""
+    local function safeConfigName(name)
+        name = tostring(name or ""):gsub("[^%w%._%- ]", "_"):gsub("^%s+", ""):gsub("%s+$", "")
+        return (name == "" and "default" or name):sub(1, 64)
+    end
+    local function ensureConfigFolder()
+        pcall(function() if not isfolder(configFolder) then makefolder(configFolder) end end)
+    end
+    local function configPath(name)
+        return configFolder .. "/" .. safeConfigName(name) .. ".json"
+    end
+    local function listConfigNames()
+        ensureConfigFolder()
+        local names = {}
+        local ok, files = pcall(listfiles, configFolder)
+        if ok and type(files) == "table" then
+            for _, path in ipairs(files) do
+                local name = tostring(path):match("([^/\\]+)%.json$")
+                if name then table.insert(names, name) end
+            end
+        end
+        table.sort(names)
+        return names
+    end
+    local function colorData(color) return { color.R, color.G, color.B } end
+    local function captureControls()
+        local controls = {}
+        for id, control in pairs(Toggles) do
+            if control and control.Type == "Toggle" then
+                controls[id] = { type = "Toggle", value = control.Value == true }
+            end
+        end
+        for id, control in pairs(Options) do
+            if control and control.Type == "Slider" then
+                controls[id] = { type = "Slider", value = control.Value }
+            elseif control and control.Type == "KeyPicker" then
+                controls[id] = { type = "KeyPicker", value = control.Value }
+            elseif control and control.Type == "Dropdown" then
+                controls[id] = { type = "Dropdown", value = control.Value }
+            end
+        end
+        return controls
+    end
+    local function saveConfig(name)
+        name = safeConfigName(name or selectedConfig)
+        ensureConfigFolder()
+        local data = {
+            version = 4, name = name, controls = captureControls(),
+            opacity = Library.UIOpacity, compact = Library.CompactMode,
+            performance = Library.PerformanceMode, showFPS = Library.ShowFPS,
+            rainbow = Library.RainbowEnabled, rainbowSpeed = Library.RainbowSpeed,
+            gradient = Library.GradientEnabled, width = self.Size.X, height = self.Size.Y,
+            x = self.Position.X, y = self.Position.Y,
+            accent = colorData(Library.StaticAccentColor), background = colorData(Library.BackgroundColor),
+            panels = colorData(Library.MainColor), text = colorData(Library.FontColor),
+            outline = colorData(Library.OutlineColor), gradientTop = colorData(Library.GradientTopColor),
+            gradientBottom = colorData(Library.GradientBottomColor),
+            menuKey = menuPicker.Value, panicKey = panicPicker.Value
+        }
+        local ok = pcall(function() writefile(configPath(name), HttpService:JSONEncode(data)) end)
+        if ok then selectedConfig = name end
+        return ok
+    end
+    local function loadConfig(name)
+        name = safeConfigName(name or selectedConfig)
+        local wasVisible, wasToggled = self.Visible, Library.Toggled
+        local ok, data = pcall(function() return HttpService:JSONDecode(readfile(configPath(name))) end)
+        if not ok or type(data) ~= "table" or data.version ~= 4 or type(data.controls) ~= "table" then return false end
+        local function color(value, fallback)
+            return type(value) == "table" and Color3.new(value[1] or fallback.R, value[2] or fallback.G, value[3] or fallback.B) or fallback
+        end
+        Options["UESettingsAccent" .. suffix]:SetValueRGB(color(data.accent, Library.StaticAccentColor))
+        Options["UESettingsBackground" .. suffix]:SetValueRGB(color(data.background, Library.BackgroundColor))
+        Options["UESettingsPanels" .. suffix]:SetValueRGB(color(data.panels, Library.MainColor))
+        Options["UESettingsText" .. suffix]:SetValueRGB(color(data.text, Library.FontColor))
+        Options["UESettingsOutline" .. suffix]:SetValueRGB(color(data.outline, Library.OutlineColor))
+        Options["UESettingsGradientTop" .. suffix]:SetValueRGB(color(data.gradientTop, Library.GradientTopColor))
+        Options["UESettingsGradientBottom" .. suffix]:SetValueRGB(color(data.gradientBottom, Library.GradientBottomColor))
+        if data.opacity ~= nil then Options["UESettingsOpacity" .. suffix]:SetValue(data.opacity) end
+        if data.rainbowSpeed ~= nil then Options["UESettingsRainbowSpeed" .. suffix]:SetValue(data.rainbowSpeed) end
+        if data.width and data.height then self.Size = Vector2.new(data.width, data.height) end
+        if data.x and data.y then self.Position = Vector2.new(data.x, data.y) end
+        local toggleStates, previous = {}, {}
+        for id, saved in pairs(data.controls) do
+            local control = Toggles[id] or Options[id]
+            if control and type(saved) == "table" and saved.value ~= nil then
+                if control.Type == "Toggle" and type(saved.value) == "boolean" then
+                    toggleStates[id] = saved.value
+                elseif control.Type == "Slider" or control.Type == "Dropdown" then
+                    pcall(function() control:SetValue(saved.value) end)
+                elseif control.Type == "KeyPicker" then
+                    control.Value = saved.value
+                end
+            end
+        end
+        for id, value in pairs(toggleStates) do
+            local control = Toggles[id]
+            if control then previous[id] = control.Value == true; control.Value = value end
+        end
+        for id, value in pairs(toggleStates) do
+            local control = Toggles[id]
+            if control and previous[id] ~= value then
+                safeCallback(control.Callback, value)
+                safeCallback(control.Changed, value)
+            end
+        end
+        for id, value in pairs(toggleStates) do
+            if Toggles[id] then Toggles[id].Value = value end
+        end
+        if data.menuKey then menuPicker.Value = data.menuKey end
+        if data.panicKey then panicPicker.Value = data.panicKey end
+        self.Visible, Library.Toggled = wasVisible, wasToggled
+        self._visibilityDirty = true
+        selectedConfig = name
+        return true
+    end
+    local configName = profiles:AddInput("UESettingsConfigName" .. suffix, {
+        Text = "Config Name", Default = "default", Placeholder = "config name"
+    })
+    local configPicker = profiles:AddDropdown("UESettingsConfigPicker" .. suffix, {
+        Text = "Choose Config", Values = listConfigNames(), AllowNull = true,
+        Callback = function(value)
+            if type(value) == "string" and value ~= "" then
+                selectedConfig = value
+                if configName and configName.SetValue then configName:SetValue(value) end
+            end
+        end
+    })
+    local function refreshConfigs()
+        local names = listConfigNames()
+        if configPicker and configPicker.SetValues then configPicker:SetValues(names) end
+        return names
+    end
+    profiles:AddButton({ Text = "Create / Overwrite Config", Func = function()
+        local requested = configName and configName.Value or ""
+        if selectedConfig ~= "" and (requested == "" or requested == "default") then requested = selectedConfig end
+        saveConfig(requested)
+        refreshConfigs()
+    end })
+    profiles:AddButton({ Text = "Load Selected Config", Func = function()
+        loadConfig(selectedConfig ~= "" and selectedConfig or (configName and configName.Value))
+    end })
+    profiles:AddButton({ Text = "Refresh Configs", Func = refreshConfigs })
+    Library.Configs = { Folder = configFolder, Save = saveConfig, Load = loadConfig, Refresh = refreshConfigs }
+
+    return tab
+end
+
+function WindowMethods:Show()
+    if self.Popup then
+        for _, window in ipairs(Library.Windows) do
+            if not window.Popup and window.Visible then
+                window._popupHidden = true
+                window.Visible = false
+            end
+        end
+    end
+    self.Visible = true
+    Library.Toggled = true
+    self._visibilityDirty = true
+    return self
+end
+
+function WindowMethods:Hide(silent)
+    self.Visible = false
+    self.OpenDropdown = nil
+    self.OpenColorPicker = nil
+    self.ColorInput = nil
+    self.ColorDrag = nil
+    self.SliderDrag = nil
+    if self.Popup then
+        Library._inputBlockMouse = true
+        if not silent then
+            for _, window in ipairs(Library.Windows) do
+                if window._popupHidden then
+                    window._popupHidden = nil
+                    window.Visible = true
+                    window._visibilityDirty = true
+                end
+            end
+        end
+    else
+        Library.Toggled = false
+        for _, window in ipairs(Library.Windows) do
+            if window.Popup and window.Visible then window:Hide(true) end
+        end
+    end
+    return self
+end
+
+function WindowMethods:Toggle()
+    if self.Popup then
+        if self.Visible then self:Hide() else self:Show() end
+        return self.Visible
+    end
+    return Library:Toggle()
+end
+
+function WindowMethods:Destroy()
+    self.Destroyed = true
+    for _, object in ipairs(self._drawings) do removeDrawing(object) end
+end
+
+function Library:CreateWindow(...)
+    local first = select(1, ...)
+    local info
+    if type(first) == "table" then
+        info = first
+    else
+        info = { Title = tostring(first or "UE Matcha") }
+    end
+
+    local width, height = 620, 1040
+    if info.Size then
+        pcall(function()
+            width = info.Size.X
+            height = info.Size.Y
+        end)
+    end
+    if type(info.Width) == "number" then width = info.Width end
+    if type(info.Height) == "number" then height = info.Height end
+    width = math.floor(width * UI_SCALE + 0.5)
+    height = math.floor(height * UI_SCALE + 0.5)
+
+    local position = Vector2.new(100, 100)
+    if info.Position then
+        pcall(function() position = Vector2.new(info.Position.X, info.Position.Y) end)
+    elseif info.Center ~= false then
+        pcall(function()
+            local camera = workspace.CurrentCamera
+            local viewport = camera.ViewportSize
+            position = Vector2.new((viewport.X - width) / 2, (viewport.Y - height) / 2)
+        end)
+    end
+
+    local window = setmetatable({
+        Title = info.Title or "UE Matcha",
+        Position = position,
+        Size = Vector2.new(width, height),
+        Visible = info.AutoShow ~= false,
+        ZBase = tonumber(info.ZBase) or 0,
+        Popup = info.Popup == true or info.AutoShow == false,
+        Tabs = {}, TabList = {}, ActiveTab = nil,
+        _drawings = {}, _activeControls = {}, _activeTabboxPages = {},
+        LastMouseDown = false, Destroyed = false,
+        MousePosition = Vector2.new(Mouse.X, Mouse.Y),
+        _visibilityDirty = true, _allHidden = false
+    }, WindowMethods)
+
+    table.insert(self.Windows, window)
+    if window.Visible then self.Toggled = true end
+    -- AutoShow=false windows are auxiliary popups. They use their own close
+    -- buttons and must not receive another Settings tab or an End keybind.
+    if #self.Windows == 1 and info.AutoShow ~= false and info.SettingsTab ~= false and info.BuiltInSettings ~= false then
+        window:_buildSettingsTab(width, height)
+    end
+
+    task.spawn(function()
+        while not Library._unloaded and not window.Destroyed do
+            local ok, err = pcall(function() window:Step() end)
+            if not ok then
+                warn("UE Matcha UI step error: " .. tostring(err))
+                task.wait(0.25)
+            else
+                task.wait(Library.PerformanceMode and 0.05 or 0.016)
+            end
+        end
+    end)
+
+    return window
+end
+
+function Library:WindowAt(point, exclude)
+    if not self or not self.Windows or not point then return nil end
+    local best
+    for _, window in ipairs(self.Windows) do
+        if window ~= exclude and window.Visible then
+            local px, py = window.Position.X, window.Position.Y
+            local w, h = window.Size.X, window.Size.Y
+            if point.X >= px and point.X <= px + w and point.Y >= py and point.Y <= py + h then
+                if not best or (window.ZBase or 0) > (best.ZBase or 0) then best = window end
+            end
+        end
+    end
+    return best
+end
+
+function Library:Toggle()
+    local anyVisible = false
+    for _, window in ipairs(self.Windows) do
+        if window.Visible then
+            anyVisible = true
+            break
+        end
+    end
+    local show = not anyVisible
+    self.Toggled = show
+    for _, window in ipairs(self.Windows) do
+        if window.Popup then
+            if window.Visible then window:Hide(true) end
+        else
+            window._popupHidden = nil
+            window.Visible = show
+            if show then window._visibilityDirty = true end
+        end
+    end
+    return show
+end
+
+function Library:Unload()
+    if self._unloaded then return end
+    self._unloaded = true
+    self.Toggled = false
+    if self._wheelConnections then
+        for _, connection in ipairs(self._wheelConnections) do
+            pcall(function() connection:Disconnect() end)
+        end
+        self._wheelConnections = nil
+    end
+    for _, callback in ipairs(self.UnloadCallbacks) do safeCallback(callback) end
+    for _, object in ipairs(self._drawings) do removeDrawing(object) end
+    self.Unloaded = true
+end
+
+-- Compatibility no-ops for source-only registry/signal helpers.
+function Library:AddToRegistry(instance) return instance end
+function Library:RemoveFromRegistry(instance) return instance end
+function Library:GiveSignal(signal) return signal end
+function Library:AddToolTip(text, object) return object end
+function Library:MouseIsOverOpenedFrame() return false end
+function Library:IsMouseOverFrame() return false end
+function Library:UpdateDependencyBoxes() end
+function Library:SetNotifySide(side) self.NotifyConfig.Alignment = side end
+function Library:SetNotifyPosition(x, y)
+    self.NotifyConfig.PositionX = x or 0
+    self.NotifyConfig.PositionY = y or 40
+end
+function Library:ApplyGlow(instance) return instance end
+function Library:ApplyTextStroke(instance) return instance end
+function Library:MakeDraggable(instance) return instance end
+function Library:OnHighlight(instance) return instance end
+function Library:Create() return nil end
+function Library:CreateLabel() return nil end
+function Library:GetTextBounds(text, font, size)
+    local fontSize = tonumber(size) or self.FontSize
+    return #tostring(text or "") * fontSize * 0.55, fontSize + 2
+end
+
+Environment.Library = Library
+Environment.UELibrary = Library
+Environment.Toggles = Toggles
+Environment.Options = Options
+
+return Library
