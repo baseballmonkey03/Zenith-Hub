@@ -1,3 +1,4 @@
+```
 -- UE / Linoria-style UI compatibility port for Matcha LuaVM
 -- Drawing-based: no Instance.new, ScreenGui, UDim2, Enum, RunService, or TweenService.
 
@@ -934,6 +935,35 @@ local function createSantaHat(window)
     end
     pom(ink, 13, 12)
     pom(snow, 14, 9.5)
+
+    -- "UI made by Haunted" follows the curve of the white fur cuff.
+    -- These are separate Drawing text objects, positioned in the same
+    -- top-right-relative coordinate system as the hat artwork.
+    local credit = "UI made by Haunted"
+    local spacing = 2.55
+    local startX = 15
+    for index = 1, #credit do
+        local character = credit:sub(index, index)
+        if character ~= " " then
+            local localX = startX + (index - 1) * spacing
+            local offsetX = localX - 15
+            local localY = 38 + 0.20 * offsetX + 0.001 * offsetX * offsetX
+            local label = window:_draw("Text", {
+                Text = character,
+                Color = ink,
+                Size = 5,
+                Outline = false,
+                Center = true,
+                ZIndex = 15
+            })
+            table.insert(hat, {
+                object = label,
+                dx = localX - 59,
+                dy = localY - 43
+            })
+        end
+    end
+
     return hat
 end
 
@@ -2813,3 +2843,4 @@ Environment.Toggles = Toggles
 Environment.Options = Options
 
 return Library
+```
