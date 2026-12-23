@@ -935,34 +935,21 @@ local function createSantaHat(window)
     pom(ink, 13, 12)
     pom(snow, 14, 9.5)
 
-    -- Curved creator credit on the white cuff. Larger lettering and a
-    -- dark outline keep it readable at normal UI scale.
-    local credit = "UI made by Haunted"
-    local spacing = 3.05
-    local startX = 11
-    local visibleIndex = 0
-    for index = 1, #credit do
-        local character = credit:sub(index, index)
-        if character ~= " " then
-            local localX = startX + visibleIndex * spacing
-            local offsetX = localX - startX
-            local localY = 38 + 0.18 * offsetX + 0.0015 * offsetX * offsetX
-            local label = window:_draw("Text", {
-                Text = character,
-                Color = Color3.fromRGB(35, 18, 20),
-                Size = 8,
-                Outline = true,
-                Center = true,
-                ZIndex = 30
-            })
-            table.insert(hat, {
-                object = label,
-                dx = localX - 59,
-                dy = localY - 43
-            })
-            visibleIndex = visibleIndex + 1
-        end
-    end
+    -- Single readable credit line centered on the white cuff.
+    -- Separate per-character drawings caused the letters to overlap.
+    local credit = window:_draw("Text", {
+        Text = "UI made by Haunted",
+        Color = Color3.fromRGB(25, 16, 18),
+        Size = 6,
+        Outline = true,
+        Center = true,
+        ZIndex = 30
+    })
+    table.insert(hat, {
+        object = credit,
+        dx = 36 - 59,
+        dy = 47 - 43
+    })
 
     return hat
 end
