@@ -2199,6 +2199,12 @@ end
 
 function WindowMethods:Step()
     if self.Destroyed or Library._unloaded then return end
+
+    -- Refresh the window's cursor position every step. The previous fix
+    -- initialized self.MousePosition only once when the window was created,
+    -- which left the drag logic reading a stale cursor coordinate forever.
+    self.MousePosition = MousePosition
+
     local now = os.clock()
     self._fpsFrames = (self._fpsFrames or 0) + 1
     self._fpsStarted = self._fpsStarted or now
@@ -2211,7 +2217,7 @@ function WindowMethods:Step()
     end
     self:_render()
 
-    local mousePosition = self.MousePosition or MousePosition
+    local mousePosition = MousePosition
     local mouseDown = ismouse1pressed()
     local mouseClick = mouseDown and not self.LastMouseDown
 
