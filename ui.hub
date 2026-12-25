@@ -1,3 +1,4 @@
+```
 -- UE / Linoria-style UI compatibility port for Matcha LuaVM
 -- Drawing-based: no Instance.new, ScreenGui, UDim2, Enum, RunService, or TweenService.
 
@@ -10,7 +11,49 @@ if not LocalPlayer then
     until LocalPlayer
 end
 
-local Mouse = LocalPlayer:GetMouse()
+-- Matcha builds may document Player:GetMouse() but omit it at runtime.
+-- Track the cursor from UserInputService input events instead, and keep a
+-- small Mouse-compatible table for the few legacy Mouse.X / Mouse.Y reads.
+local MousePosition = Vector2.new(0, 0)
+local Mouse = {}
+
+local function updateMousePosition(input)
+    if not input then return end
+    pcall(function()
+        local position = input.Position
+        if position then
+            MousePosition = Vector2.new(position.X, position.Y)
+        end
+    end)
+end
+
+pcall(function()
+    local UserInputService = game:GetService("UserInputService")
+
+    UserInputService.InputBegan:Connect(function(input)
+        updateMousePosition(input)
+    end)
+
+    UserInputService.InputEnded:Connect(function(input)
+        updateMousePosition(input)
+    end)
+
+    -- InputChanged is optional in some Matcha builds. Use it when present so
+    -- dragging, sliders, color pickers, and scrolling can follow the cursor.
+    pcall(function()
+        UserInputService.InputChanged:Connect(function(input)
+            updateMousePosition(input)
+        end)
+    end)
+end)
+
+setmetatable(Mouse, {
+    __index = function(_, key)
+        if key == "X" then return MousePosition.X end
+        if key == "Y" then return MousePosition.Y end
+    end
+})
+
 local HttpService = game:GetService("HttpService")
 local Environment = (type(getgenv) == "function" and getgenv()) or _G
 
@@ -797,17 +840,6 @@ do
         end)
     end
 end
-do
-    local ok, mouse = pcall(function() return LocalPlayer:GetMouse() end)
-    if ok and mouse then
-        table.insert(wheelReaders, function()
-            local called, value = pcall(function() return mouse.Wheel end)
-            if called and type(value) == "number" then return value end
-            return nil
-        end)
-    end
-end
-
 local function readWheel()
     local sawZero = false
     for _, reader in ipairs(wheelReaders) do
@@ -1412,7 +1444,7 @@ function WindowMethods:_renderDropdownOverlay(control)
 
     if control._resizeDrag then
         if ismouse1pressed() then
-            local delta = math.floor(((Mouse.Y - (control._resizeStartY or Mouse.Y)) / itemHeight) + 0.5)
+            local delta = math.floor(((MousePosition.Y - (control._resizeStartY or MousePosition.Y)) / itemHeight) + 0.5)
             control._dropRows = math.floor(clamp((control._resizeStartRows or rows) + delta, math.min(3, total), total))
         else
             control._resizeDrag = false
@@ -1422,7 +1454,7 @@ function WindowMethods:_renderDropdownOverlay(control)
             local track = control._scrollTrackRect
             local handle = control._scrollHandleRect
             local travel = math.max(1, track.h - handle.h)
-            local relative = clamp((Mouse.Y - track.y - (control._scrollGrab or handle.h / 2)) / travel, 0, 1)
+            local relative = clamp((MousePosition.Y - track.y - (control._scrollGrab or handle.h / 2)) / travel, 0, 1)
             control._dropScroll = math.floor(relative * scrollMax + 0.5)
         else
             control._scrollDrag = false
@@ -1641,7 +1673,7 @@ function WindowMethods:_render()
         self._visibilityRefresh = true
     end
 
-    self.MousePosition = Vector2.new(Mouse.X, Mouse.Y)
+    self.MousePosition = MousePosition
     local position, size = self.Position, self.Size
     local frame = self.Frame
 
@@ -2164,7 +2196,7 @@ function WindowMethods:Step()
     end
     self:_render()
 
-    local mousePosition = self.MousePosition or Vector2.new(Mouse.X, Mouse.Y)
+    local mousePosition = self.MousePosition or MousePosition
     local mouseDown = ismouse1pressed()
     local mouseClick = mouseDown and not self.LastMouseDown
 
@@ -2719,7 +2751,7 @@ function Library:CreateWindow(...)
         Tabs = {}, TabList = {}, ActiveTab = nil,
         _drawings = {}, _activeControls = {}, _activeTabboxPages = {},
         LastMouseDown = false, Destroyed = false,
-        MousePosition = Vector2.new(Mouse.X, Mouse.Y),
+        MousePosition = MousePosition,
         _visibilityDirty = true, _allHidden = false
     }, WindowMethods)
 
@@ -2828,3 +2860,4 @@ Environment.Toggles = Toggles
 Environment.Options = Options
 
 return Library
+```
