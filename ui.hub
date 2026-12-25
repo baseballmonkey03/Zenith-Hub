@@ -1,4 +1,3 @@
-```
 -- UE / Linoria-style UI compatibility port for Matcha LuaVM
 -- Drawing-based: no Instance.new, ScreenGui, UDim2, Enum, RunService, or TweenService.
 
@@ -11,41 +10,67 @@ if not LocalPlayer then
     until LocalPlayer
 end
 
--- Matcha builds may document Player:GetMouse() but omit it at runtime.
--- Track the cursor from UserInputService input events instead, and keep a
--- small Mouse-compatible table for the few legacy Mouse.X / Mouse.Y reads.
+-- Matcha can expose Player:GetMouse in its docs while omitting it in a
+-- particular runtime build. Keep the legacy Mouse.X / Mouse.Y interface,
+-- but feed it from UserInputService input events instead.
 local MousePosition = Vector2.new(0, 0)
 local Mouse = {}
 
 local function updateMousePosition(input)
     if not input then return end
+
+    local updated = false
     pcall(function()
         local position = input.Position
-        if position then
+        if position and type(position.X) == "number" and type(position.Y) == "number" then
             MousePosition = Vector2.new(position.X, position.Y)
+            updated = true
         end
     end)
+
+    -- Some input backends provide movement as Delta rather than an absolute
+    -- Position. Use it only when an absolute position was not supplied.
+    if not updated then
+        pcall(function()
+            local delta = input.Delta
+            if delta and type(delta.X) == "number" and type(delta.Y) == "number" then
+                MousePosition = Vector2.new(
+                    MousePosition.X + delta.X,
+                    MousePosition.Y + delta.Y
+                )
+            end
+        end)
+    end
 end
 
-pcall(function()
-    local UserInputService = game:GetService("UserInputService")
+local UserInputService = game:GetService("UserInputService")
+local MouseInputConnections = {}
 
-    UserInputService.InputBegan:Connect(function(input)
+local function connectInputSignal(signalName)
+    local signal
+    pcall(function() signal = UserInputService[signalName] end)
+    if not signal then return end
+
+    local callback = function(input)
         updateMousePosition(input)
-    end)
+    end
 
-    UserInputService.InputEnded:Connect(function(input)
-        updateMousePosition(input)
+    local ok, connection = pcall(function()
+        return signal:Connect(callback)
     end)
-
-    -- InputChanged is optional in some Matcha builds. Use it when present so
-    -- dragging, sliders, color pickers, and scrolling can follow the cursor.
-    pcall(function()
-        UserInputService.InputChanged:Connect(function(input)
-            updateMousePosition(input)
+    if not ok then
+        ok, connection = pcall(function()
+            return signal:connect(callback)
         end)
-    end)
-end)
+    end
+    if ok and connection then
+        table.insert(MouseInputConnections, connection)
+    end
+end
+
+connectInputSignal("InputBegan")
+connectInputSignal("InputChanged")
+connectInputSignal("InputEnded")
 
 setmetatable(Mouse, {
     __index = function(_, key)
@@ -1444,7 +1469,7 @@ function WindowMethods:_renderDropdownOverlay(control)
 
     if control._resizeDrag then
         if ismouse1pressed() then
-            local delta = math.floor(((MousePosition.Y - (control._resizeStartY or MousePosition.Y)) / itemHeight) + 0.5)
+            local delta = math.floor(((Mouse.Y - (control._resizeStartY or Mouse.Y)) / itemHeight) + 0.5)
             control._dropRows = math.floor(clamp((control._resizeStartRows or rows) + delta, math.min(3, total), total))
         else
             control._resizeDrag = false
@@ -1454,7 +1479,7 @@ function WindowMethods:_renderDropdownOverlay(control)
             local track = control._scrollTrackRect
             local handle = control._scrollHandleRect
             local travel = math.max(1, track.h - handle.h)
-            local relative = clamp((MousePosition.Y - track.y - (control._scrollGrab or handle.h / 2)) / travel, 0, 1)
+            local relative = clamp((Mouse.Y - track.y - (control._scrollGrab or handle.h / 2)) / travel, 0, 1)
             control._dropScroll = math.floor(relative * scrollMax + 0.5)
         else
             control._scrollDrag = false
@@ -2175,16 +2200,6 @@ end
 function WindowMethods:Step()
     if self.Destroyed or Library._unloaded then return end
     local now = os.clock()
-    if self._titleCycleTitles then
-        local previous = self._titleCycleLast or now
-        self._titleCycleLast = now
-        self._titleCycleElapsed = (self._titleCycleElapsed or 0) + math.max(0, now - previous)
-        if self._titleCycleElapsed >= (self._titleCycleInterval or 3) then
-            self._titleCycleElapsed = self._titleCycleElapsed % (self._titleCycleInterval or 3)
-            self._titleCycleIndex = (self._titleCycleIndex or 1) % #self._titleCycleTitles + 1
-            self.Title = self._titleCycleTitles[self._titleCycleIndex]
-        end
-    end
     self._fpsFrames = (self._fpsFrames or 0) + 1
     self._fpsStarted = self._fpsStarted or now
     if now - self._fpsStarted >= 0.5 then
@@ -2738,11 +2753,6 @@ function Library:CreateWindow(...)
 
     local window = setmetatable({
         Title = info.Title or "UE Matcha",
-        _titleCycleTitles = info.Title == "Zenith Hub" and { "Zenith Hub", "UI made by Haunted" } or nil,
-        _titleCycleIndex = 1,
-        _titleCycleElapsed = 0,
-        _titleCycleInterval = 3,
-        _titleCycleLast = os.clock(),
         Position = position,
         Size = Vector2.new(width, height),
         Visible = info.AutoShow ~= false,
@@ -2825,6 +2835,12 @@ function Library:Unload()
         end
         self._wheelConnections = nil
     end
+    if MouseInputConnections then
+        for _, connection in ipairs(MouseInputConnections) do
+            pcall(function() connection:Disconnect() end)
+        end
+        MouseInputConnections = {}
+    end
     for _, callback in ipairs(self.UnloadCallbacks) do safeCallback(callback) end
     for _, object in ipairs(self._drawings) do removeDrawing(object) end
     self.Unloaded = true
@@ -2860,4 +2876,3 @@ Environment.Toggles = Toggles
 Environment.Options = Options
 
 return Library
-```
