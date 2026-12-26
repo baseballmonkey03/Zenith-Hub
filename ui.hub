@@ -2172,6 +2172,17 @@ end
 function WindowMethods:Step()
     if self.Destroyed or Library._unloaded then return end
 
+    -- Periodically alternate the main window title without changing Zenith Hub's
+    -- feature code or adding a separate UI control.
+    if not self.Popup then
+        local titleNow = os.clock()
+        if not self._titleFlashNext or titleNow >= self._titleFlashNext then
+            self._titleFlashCredit = not self._titleFlashCredit
+            self.Title = self._titleFlashCredit and "UI made by Haunted" or self._titleFlashBase
+            self._titleFlashNext = titleNow + 1.5
+        end
+    end
+
     local currentMousePosition = self.MousePosition
     pcall(function()
         local x, y = Mouse.X, Mouse.Y
@@ -2737,6 +2748,9 @@ function Library:CreateWindow(...)
 
     local window = setmetatable({
         Title = info.Title or "UE Matcha",
+        _titleFlashBase = tostring(info.Title or "Zenith Hub"),
+        _titleFlashCredit = false,
+        _titleFlashNext = nil,
         Position = position,
         Size = Vector2.new(width, height),
         Visible = info.AutoShow ~= false,
@@ -2753,7 +2767,9 @@ function Library:CreateWindow(...)
     if window.Visible then self.Toggled = true end
     -- AutoShow=false windows are auxiliary popups. They use their own close
     -- buttons and must not receive another Settings tab or an End keybind.
-    if #self.Windows == 1 and info.AutoShow ~= false and info.SettingsTab ~= false and info.BuiltInSettings ~= false then
+    -- Always include Haunted's built-in Settings tab on the primary window.
+    -- Ignore adapter flags that previously suppressed the tab.
+    if #self.Windows == 1 and info.AutoShow ~= false then
         window:_buildSettingsTab(width, height)
     end
 
