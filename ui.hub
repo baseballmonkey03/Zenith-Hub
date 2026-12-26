@@ -743,9 +743,26 @@ local function dropdownRows(control)
 end
 
 local wheelTotal = 0
+local mouseButton1Down = false
 do
     local ok, uis = pcall(function() return game:GetService("UserInputService") end)
     if ok and uis then
+        local function isMouseButton1(input)
+            local matched = false
+            pcall(function()
+                matched = input.KeyCode == Enum.KeyCode.MouseButton1
+            end)
+            return matched
+        end
+
+        local function onMouseBegan(input)
+            if isMouseButton1(input) then mouseButton1Down = true end
+        end
+
+        local function onMouseEnded(input)
+            if isMouseButton1(input) then mouseButton1Down = false end
+        end
+
         local function onInput(input)
             local delta = 0
             pcall(function()
@@ -761,6 +778,19 @@ do
             if delta ~= 0 then wheelTotal = wheelTotal + delta end
         end
         local connections = {}
+        local function connectSignal(name, callback)
+            local ok2, signal = pcall(function() return uis[name] end)
+            if not (ok2 and signal) then return end
+            local ok3, connection = pcall(function() return signal:Connect(callback) end)
+            if not (ok3 and connection) then
+                ok3, connection = pcall(function() return signal:connect(callback) end)
+            end
+            if ok3 and connection then table.insert(connections, connection) end
+        end
+
+        connectSignal("InputBegan", onMouseBegan)
+        connectSignal("InputEnded", onMouseEnded)
+
         for _, name in ipairs({ "InputChanged", "InputBegan" }) do
             local ok2, signal = pcall(function() return uis[name] end)
             if ok2 and signal then
@@ -1641,7 +1671,6 @@ function WindowMethods:_render()
         self._visibilityRefresh = true
     end
 
-    self.MousePosition = Vector2.new(Mouse.X, Mouse.Y)
     local position, size = self.Position, self.Size
     local frame = self.Frame
 
@@ -2142,6 +2171,16 @@ end
 
 function WindowMethods:Step()
     if self.Destroyed or Library._unloaded then return end
+
+    local currentMousePosition = self.MousePosition
+    pcall(function()
+        local x, y = Mouse.X, Mouse.Y
+        if type(x) == "number" and type(y) == "number" then
+            currentMousePosition = Vector2.new(x, y)
+        end
+    end)
+    if currentMousePosition then self.MousePosition = currentMousePosition end
+
     local now = os.clock()
     self._fpsFrames = (self._fpsFrames or 0) + 1
     self._fpsStarted = self._fpsStarted or now
@@ -2154,8 +2193,10 @@ function WindowMethods:Step()
     end
     self:_render()
 
-    local mousePosition = self.MousePosition or Vector2.new(Mouse.X, Mouse.Y)
-    local mouseDown = ismouse1pressed()
+    local mousePosition = self.MousePosition or Vector2.new(0, 0)
+    local nativeMouseDown = false
+    pcall(function() nativeMouseDown = ismouse1pressed() end)
+    local mouseDown = mouseButton1Down or nativeMouseDown
     local mouseClick = mouseDown and not self.LastMouseDown
 
     self:_updateKeyPickers()
@@ -2772,6 +2813,7 @@ function Library:Unload()
     if self._unloaded then return end
     self._unloaded = true
     self.Toggled = false
+    mouseButton1Down = false
     if self._wheelConnections then
         for _, connection in ipairs(self._wheelConnections) do
             pcall(function() connection:Disconnect() end)
